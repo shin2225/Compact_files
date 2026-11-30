@@ -47,7 +47,14 @@ def _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, inf
 
     if modes == {"archive"}:
         # 長期保存は書き換えないので、ハードリンクで実体を共有し読み取り専用にする
-        same_dev = [f for f in others if f.dev == keep.dev]
+        from .extradata import extra_data
+        with_extra = {f.path: extra_data(f.path) for f in others}
+        for f in others:
+            if with_extra[f.path]:
+                info.append({"hash": h, "size": size, "files": [str(keep.path), str(f.path)],
+                             "kind": "duplicate-extra-data",
+                             "reason": f"本文は同じですが、{with_extra[f.path]}。ハードリンクでまとめると失われるため提案しません"})
+        same_dev = [f for f in others if f.dev == keep.dev and not with_extra[f.path]]
         if not same_dev:
             info.append({**base, "kind": "duplicate-other-volume",
                          "reason": "別のドライブにあるため、実体を共有できません"})
@@ -78,6 +85,11 @@ def _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, inf
     else:
         risk = "medium"  # active は1件ずつ確認する
     reason = f"残すファイルと内容が完全に一致（blake2b: {h[:12]}…）"
+    from .extradata import extra_data
+    extras = [x for x in (extra_data(f.path) for f in others) if x]
+    if extras:
+        reason += f"。ただし{extras[0]}ため、隔離はできますが自動の完全削除はしません"
+        risk = "high" if risk == "high" else "medium"
     if not names_similar:
         reason += "。ただし名前が違うため、別の用途のコピーかもしれません"
     if "sync" in tags:

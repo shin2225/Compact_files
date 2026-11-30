@@ -191,7 +191,9 @@ def items_from_manifest(m: dict, ok: list[dict]) -> list[dict]:
         except ValueError:
             return p
 
+    from .actions import purge_key
     return [{
+        "key": purge_key(it),
         "path": f"{rel(it['from'])}（現在は隔離中: {it['to']}）", "rel": rel(it["from"]), "to": it["to"],
         "size": it.get("size", 0), "reason": it.get("reason", ""), "risk": it.get("risk", "high"),
         "keep": rel(it["keep"]["path"]) if it.get("keep") else None,

@@ -131,6 +131,7 @@ INFO_LABEL = {
     "duplicate-cross-mode": "モードをまたぐ重複（どちらも消さない）",
     "duplicate-keep-both": "まとめないほうがよい重複",
     "duplicate-other-volume": "別ドライブの重複",
+    "duplicate-extra-data": "本文以外のデータがある重複（まとめない）",
     "compress": "圧縮の見積もり（実行は未実装）",
 }
 

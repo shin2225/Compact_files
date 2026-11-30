@@ -8,7 +8,8 @@ import sys
 from pathlib import Path
 
 from . import confirm
-from .actions import PlanError, apply_plan, load_manifest, plan_digest, purge, purge_candidates, undo
+from .actions import (PlanError, apply_plan, load_manifest, manifest_digest, plan_digest, purge,
+                      purge_candidates, undo)
 from .confirm import items_from_plan
 from .config import load_config
 from .plan import build_plan, load_plan, save_plan
@@ -143,8 +144,10 @@ def cmd_undo(a) -> int:
 
 
 def cmd_purge(a) -> int:
-    m = load_manifest(Path(a.manifest))
-    ok, ng = purge_candidates(m, Path(a.manifest))
+    mpath = Path(a.manifest)
+    digest = manifest_digest(mpath)  # 確認中に記録が書き換えられたら実行しない
+    m = load_manifest(mpath)
+    ok, ng = purge_candidates(m, mpath)
     for it in ng:
         print(f"削除しません: {it['to']}\n  理由: {it['why']}")
     if not ok:
@@ -156,7 +159,11 @@ def cmd_purge(a) -> int:
                            phrase=lambda n: confirm.purge_phrase(root, n))
     if not selected:
         return 1
-    n = purge(Path(a.manifest), only={it["to"] for it in selected})
+    try:
+        n = purge(mpath, only={it["key"] for it in selected}, expected_digest=digest)
+    except PlanError as e:
+        print(f"何もせずに中止しました: {e}")
+        return 1
     print(f"\n完全に削除しました: {n} 件")
     return 0
 

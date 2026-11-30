@@ -9,8 +9,10 @@ import unittest
 from pathlib import Path
 
 from compacter import confirm
-from compacter.actions import (PlanError, apply_plan, item_key, load_manifest, plan_digest, purge,
-                               purge_candidates, undo, validate_plan)
+from unittest import mock
+
+from compacter.actions import (PlanError, apply_plan, item_key, load_manifest, manifest_digest, move_no_overwrite,
+                               plan_digest, purge, purge_candidates, purge_key, undo, validate_plan)
 from compacter.config import Config, FolderRule, dumps, load_config, save_config
 from compacter.confirm import items_from_plan
 from compacter.review import bulk_obvious
@@ -142,7 +144,8 @@ class CompacterTest(unittest.TestCase):
         _, mpath = self._quarantined()
         ok, _ = purge_candidates(load_manifest(mpath), mpath)
         target = ok[0]["to"]
-        self.assertEqual(purge(mpath, only={target}, out=lambda _: None), 1)
+        self.assertEqual(purge(mpath, only={target}, out=lambda _: None), 0)  # パスだけのキーは受け付けない
+        self.assertEqual(purge(mpath, only={purge_key(ok[0])}, out=lambda _: None), 1)
         self.assertFalse(Path(target).exists())
         ok2, _ = purge_candidates(load_manifest(mpath), mpath)
         self.assertEqual(len(ok2), len(ok) - 1)
@@ -332,6 +335,131 @@ class CompacterTest(unittest.TestCase):
 
     def test_backup_advice_has_no_restore_point_as_backup(self):
         self.assertIn("代わりになりません", confirm.BACKUP_ADVICE)
+
+    # --- 再レビューの P0 と受け入れテスト ---
+    def _junk_plan_for(self, path: Path) -> dict:
+        """path だけを対象にした不要ファイルの提案（承認済み）を作る。"""
+        plan = self.plan()
+        for p in plan["proposals"]:
+            p["approved"] = False
+        st = os.stat(path)
+        plan["proposals"].append({
+            "id": "junk-test", "kind": "junk", "action": "quarantine", "rule": "temp", "mode": "active",
+            "remove": [{"path": str(path), "size": st.st_size, "mtime": st.st_mtime, "dev": st.st_dev, "ino": st.st_ino}],
+            "keep": None, "reason": "test", "risk": "low", "bytes_saved": st.st_size, "obvious": True, "approved": True})
+        return plan
+
+    def test_management_file_name_collision(self):
+        for name in ("manifest.json", "manifest.json.tmp-write", ".manifest.json.abc.tmp"):
+            with self.subTest(name=name):
+                f = write(self.root / name, b"precious data " + name.encode())
+                m = apply_plan(self._junk_plan_for(f), out=lambda _: None)
+                rec = m["moved"][0]
+                self.assertEqual(rec["status"], "done")
+                self.assertEqual(Path(rec["to"]).read_bytes(), b"precious data " + name.encode())
+                self.assertNotEqual(Path(rec["to"]), Path(m["manifest_path"]))
+                load_manifest(Path(m["manifest_path"]))  # manifest も壊れていない
+
+    def test_move_no_overwrite(self):
+        a, b = write(self.root / "ma", b"A"), write(self.root / "mb", b"B")
+        with self.assertRaises(FileExistsError):
+            move_no_overwrite(a, b)
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (b"A", b"B"))
+
+    def test_link_failure_does_not_remove_other_file(self):
+        a = self.root / "arch"
+        big = os.urandom(50_000)
+        write(a / "2024/x.bin", big)
+        write(a / "2025/x.bin", big)
+        plan = self.plan(config=Config(folders=[FolderRule(str(a), "archive")]))
+        d = next(p for p in plan["proposals"] if p.get("action") == "link")
+        d["approved"] = True
+        orig_path = Path(d["remove"][0]["path"])
+        real_link = os.link
+
+        def fake_link(src, dst, *args, **kw):
+            if Path(dst) == orig_path and Path(src) == Path(d["keep"]["path"]):
+                Path(dst).write_bytes(b"another app wrote this")  # 別のアプリが同じ場所に作った
+                raise FileExistsError(17, "exists", str(dst))
+            return real_link(src, dst, *args, **kw)
+
+        with mock.patch.object(os, "link", side_effect=fake_link):
+            m = apply_plan(plan, out=lambda _: None)
+        rec = m["moved"][0]
+        self.assertEqual(orig_path.read_bytes(), b"another app wrote this")  # 別のファイルは消えていない
+        self.assertEqual(Path(rec["to"]).read_bytes(), big)  # 隔離したものも残っている
+        self.assertEqual(rec["status"], "needs_check")
+
+    def test_extra_data_blocks_link_and_purge(self):
+        a = self.root / "arch"
+        big = os.urandom(50_000)
+        write(a / "2024/x.bin", big)
+        dup = write(a / "2025/x.bin", big)
+        try:
+            os.setxattr(dup, "user.note", b"only here")
+        except OSError:
+            self.skipTest("このファイルシステムは xattr に対応していない")
+        plan = self.plan(config=Config(folders=[FolderRule(str(a), "archive")]))
+        self.assertFalse([p for p in plan["proposals"] if p.get("action") == "link"])
+        self.assertTrue(any(x["kind"] == "duplicate-extra-data" for x in plan["info"]))
+        # active の重複: 隔離はできるが、自動の完全削除はしない
+        os.setxattr(self.root / "photos/IMG_001 (1).jpg", "user.note", b"only here")
+        plan = self.plan()
+        for p in plan["proposals"]:
+            p["approved"] = p["kind"] == "duplicate"
+        m = apply_plan(plan, out=lambda _: None)
+        mpath = Path(m["manifest_path"])
+        ok, ng = purge_candidates(load_manifest(mpath), mpath)
+        self.assertTrue(any("本文以外のデータ" in x["why"] for x in ng))
+        self.assertFalse(any(x["from"].endswith("IMG_001 (1).jpg") for x in ok))
+
+    def test_purge_rejects_manifest_changed_after_confirmation(self):
+        _, mpath = self._quarantined()
+        digest = manifest_digest(mpath)
+        ok, _ = purge_candidates(load_manifest(mpath), mpath)
+        m = load_manifest(mpath)
+        m["note"] = "差し替え"
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+        with self.assertRaises(PlanError):
+            purge(mpath, only={purge_key(x) for x in ok}, expected_digest=digest, out=lambda _: None)
+        self.assertTrue(all(Path(x["to"]).exists() for x in ok))
+
+    def test_keep_disappears_during_purge_batch(self):
+        plan = self.plan()
+        for p in plan["proposals"]:
+            p["approved"] = p["kind"] == "duplicate"
+        m = apply_plan(plan, out=lambda _: None)
+        mpath = Path(m["manifest_path"])
+        ok, _ = purge_candidates(load_manifest(mpath), mpath)
+        dups = [x for x in ok if x["kind"] == "duplicate"]
+        self.assertEqual(len(dups), 2)  # 同じ残すファイルを持つ2件
+        keep = Path(dups[0]["keep"]["path"])
+
+        def out(msg):
+            if msg.startswith("削除") and keep.exists():
+                keep.rename(self.root / "moved_away")  # 1件目を消した直後に残すファイルがなくなる
+
+        n = purge(mpath, only={purge_key(x) for x in dups}, out=out)
+        self.assertEqual(n, 1)  # 2件目は唯一のコピーになったので消さない
+        self.assertEqual(sum(Path(x["to"]).exists() for x in dups), 1)
+
+    def test_undo_conflict_keeps_both(self):
+        plan, mpath = self._quarantined()
+        rec = load_manifest(mpath)["moved"][0]
+        write(Path(rec["from"]), b"new file created later")
+        undo(mpath, out=lambda _: None)
+        self.assertEqual(Path(rec["from"]).read_bytes(), b"new file created later")
+        self.assertTrue(Path(rec["to"]).exists())
+        self.assertEqual(next(x for x in load_manifest(mpath)["moved"] if x["to"] == rec["to"])["status"], "needs_check")
+
+    def test_purge_ignores_non_quarantine_records(self):
+        _, mpath = self._quarantined()
+        m = load_manifest(mpath)
+        for x in m["moved"]:
+            x["record_type"] = "compress"
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+        ok, _ = purge_candidates(load_manifest(mpath), mpath)
+        self.assertEqual(ok, [])
 
 
 class ConfigTest(unittest.TestCase):

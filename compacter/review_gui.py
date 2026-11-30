@@ -14,7 +14,8 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import confirm, webbase
-from .actions import PlanError, apply_plan, load_manifest, plan_digest, purge, purge_candidates, undo
+from .actions import (PlanError, apply_plan, load_manifest, manifest_digest, plan_digest, purge,
+                      purge_candidates, undo)
 from .plan import load_plan, save_plan
 from .review import INFO_LABEL, KIND_LABEL, RISK_LABEL
 from .webbase import TokenHandler
@@ -41,7 +42,7 @@ def manifests(root: Path) -> list[dict]:
         purged = {x["to"] for x in m.get("purged", [])}
         restorable = [x for x in m.get("moved", []) if x["to"] not in purged and Path(x["to"]).exists()]
         out.append({
-            "manifest": str(mp), "name": mp.parent.name, "created_at": m.get("created_at"),
+            "manifest": str(mp), "digest": manifest_digest(mp), "name": mp.parent.name, "created_at": m.get("created_at"),
             "moved": len(m.get("moved", [])), "purged": len(purged), "restorable": len(restorable),
             "purge_items": confirm.items_from_manifest(m, ok),
             "purge_refused": [{"path": _rel(x["from"], root), "why": x["why"]} for x in ng],
@@ -145,14 +146,16 @@ class ReviewHandler(TokenHandler):
 
             if self.route == "/api/purge":
                 mp = self._manifest_path(plan, body.get("manifest", ""))
+                if body.get("digest") != manifest_digest(mp):
+                    raise PlanError("確認を始めてから記録（manifest）が変わっています。もう一度最初から確認してください")
                 m = load_manifest(mp)
                 ok, _ = purge_candidates(m, mp)
                 items = confirm.items_from_manifest(m, ok)
                 n_sel = len(set(body.get("selected") or []))
                 selected = confirm.validate_web_confirmation(
-                    items, "to", body, phrase=confirm.purge_phrase(m["root"], n_sel))
+                    items, "key", body, phrase=confirm.purge_phrase(m["root"], n_sel))
                 logs = []
-                n = purge(mp, only={it["to"] for it in selected}, out=logs.append)
+                n = purge(mp, only={it["key"] for it in selected}, expected_digest=body["digest"], out=logs.append)
                 return self.json({"purged": n, "log": logs})
         except (ValueError, KeyError, OSError) as e:
             return self.json({"error": str(e)}, 400)
@@ -532,9 +535,9 @@ function undoDialog(m) {
 }
 
 function purgeWizard(m) {
-  wizard({title: "隔離したものを完全に削除する", items: m.purge_items, keyName: "to", reversible: false, actionLabel: "完全削除",
+  wizard({title: "隔離したものを完全に削除する", items: m.purge_items, keyName: "key", reversible: false, actionLabel: "完全削除",
     phraseFor: n => `delete ${QM.root_name}/${n}`, preview: null,
-    submit: async req => { const r = await api("/api/purge", {...req, manifest: m.manifest});
+    submit: async req => { const r = await api("/api/purge", {...req, manifest: m.manifest, digest: m.digest});
       return {summary: `${r.purged} 件を完全に削除しました。`, log: r.log}; }});
 }
 
