@@ -1,0 +1,161 @@
+"""破壊的な操作の前の、多段の確認フロー。
+
+基本はすべて「提案」で、この確認を通ったものだけが実行される。
+確認は何回聞いてもよい、という方針で、段階ごとに中止できる。
+
+    ステップ1  バックアップの確認（取っていなければ方法を案内して中止）
+    ステップ2  消えるもの・理由・残るもの をすべて一覧表示
+    ステップ3  リスクが中以上のもの、または残るものがないものを 1件ずつ確認
+    ステップ4  件数の入力
+    ステップ5  確認文字列の入力（完全削除のときだけ）
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable
+
+from .review import RISK_LABEL, human
+
+Ask = Callable[[str], str]
+Out = Callable[[str], None]
+
+BACKUP_ADVICE = """\
+  バックアップの例:
+    - 外付けドライブやクラウドストレージへ対象フォルダをコピーする
+    - Windows: 「ファイル履歴」やシステムの復元ポイント
+    - Linux  : rsync -a <対象> <バックアップ先>/ 、btrfs/ZFS のスナップショット
+    - macOS  : Time Machine
+  バックアップを取ってから、もう一度実行してください。"""
+
+
+def _bar(out: Out, title: str) -> None:
+    out("")
+    out("=" * 70)
+    out(f"  {title}")
+    out("=" * 70)
+
+
+def render_item(i: int, it: dict) -> list[str]:
+    risk = RISK_LABEL.get(it.get("risk", ""), it.get("risk", "?"))
+    lines = [
+        f"  {i:>3}. 消えるもの : {it['path']}  ({human(it.get('size', 0))})",
+        f"       理由       : {it.get('reason', '')}",
+        f"       リスク     : {risk}",
+    ]
+    if it.get("keep"):
+        lines.append(f"       代わりに残る: {it['keep']}")
+    else:
+        lines.append("       代わりに残る: なし（このファイルの内容は他に残りません）")
+    return lines
+
+
+def needs_individual(it: dict) -> bool:
+    return it.get("risk") in {"medium", "high"} or not it.get("keep")
+
+
+def run(
+    items: list[dict],
+    action: str,
+    reversible: bool,
+    ask: Ask = input,
+    out: Out = print,
+    phrase: "str | Callable[[int], str] | None" = None,
+) -> list[dict]:
+    """確認を通った items を返す。中止なら空リスト。
+
+    phrase は GitHub のリポジトリ削除のような確認文字列。件数を受け取る関数を渡すと、
+    ステップ3で対象を外したあとの実際の件数から確認文字列を作る。"""
+    if not items:
+        out("対象がありません。")
+        return []
+
+    # ステップ1: バックアップ
+    _bar(out, f"ステップ1: バックアップの確認")
+    if reversible:
+        out("  この操作は隔離フォルダへの移動です。undo で元に戻せますが、")
+        out("  念のため、大切なデータのバックアップを取っておくことをおすすめします。")
+    else:
+        out("  !!! この操作はファイルを完全に削除します。元に戻せません。 !!!")
+        out("  ゴミ箱にも入りません。必ずバックアップを取ってから進めてください。")
+    if ask("  バックアップは取ってありますか? [yes/no] ").strip().lower() not in {"yes", "y"}:
+        out(BACKUP_ADVICE)
+        out("中止しました。何も変更していません。")
+        return []
+
+    # ステップ2: 全件の一覧
+    total = sum(it.get("size", 0) for it in items)
+    _bar(out, f"ステップ2: {action}の対象 {len(items)} 件（合計 {human(total)}）")
+    for i, it in enumerate(items, 1):
+        for line in render_item(i, it):
+            out(line)
+    if ask(f"\n  上の {len(items)} 件を{action}します。一覧を確認しましたか? [yes/no] ").strip().lower() not in {"yes", "y"}:
+        out("中止しました。何も変更していません。")
+        return []
+
+    # ステップ3: 注意が必要なものを1件ずつ確認
+    flagged = [it for it in items if needs_individual(it)]
+    selected = list(items)
+    if flagged:
+        _bar(out, f"ステップ3: 注意が必要な {len(flagged)} 件を1件ずつ確認")
+        out("  リスクが中以上のもの、または代わりに残るものがないものです。")
+        for i, it in enumerate(flagged, 1):
+            out("")
+            for line in render_item(i, it):
+                out(line)
+            ans = ask(f"  これを{action}しますか? [yes={action}する / no=対象から外す / quit=全体を中止] ").strip().lower()
+            if ans in {"quit", "q"}:
+                out("中止しました。何も変更していません。")
+                return []
+            if ans not in {"yes", "y"}:
+                selected.remove(it)
+                out("  → 対象から外しました。")
+    else:
+        _bar(out, "ステップ3: 注意が必要なものはありません")
+
+    if not selected:
+        out("対象がすべて外されたため、何もしません。")
+        return []
+
+    # ステップ4: 件数の入力
+    total = sum(it.get("size", 0) for it in selected)
+    _bar(out, f"ステップ4: 最終確認（{len(selected)} 件 / {human(total)}）")
+    if ask(f"  {action}する件数を数字で入力してください（{len(selected)}）: ").strip() != str(len(selected)):
+        out("件数が一致しないため中止しました。何も変更していません。")
+        return []
+
+    # ステップ5: 確認文字列（元に戻せない操作のみ）
+    if phrase:
+        text = phrase(len(selected)) if callable(phrase) else phrase
+        _bar(out, "ステップ5: 元に戻せない操作の最終確認")
+        out(f"  {len(selected)} 件のファイルを完全に削除します。この後は取り消せません。")
+        out("  続けるには、次の文字列を正確に入力してください（コピー＆ペーストではなく手で打つことを推奨）:")
+        out("")
+        out(f"      {text}")
+        out("")
+        if ask("  > ").strip() != text:
+            out("確認文字列が一致しないため中止しました。何も変更していません。")
+            return []
+    return selected
+
+
+def items_from_plan(plan: dict) -> list[dict]:
+    """plan の承認済み提案を、確認フロー用の1ファイル1行の形にする。"""
+    root = Path(plan["root"])
+
+    def rel(p: str) -> str:
+        try:
+            return str(Path(p).relative_to(root))
+        except ValueError:
+            return p
+
+    items = []
+    for p in plan["proposals"]:
+        if not p.get("approved"):
+            continue
+        for r in p["remove"]:
+            items.append({
+                "id": p["id"], "path": rel(r["path"]), "abs_path": r["path"], "size": r["size"],
+                "reason": p["reason"], "risk": p["risk"],
+                "keep": rel(p["keep"]["path"]) if p.get("keep") else None,
+            })
+    return items

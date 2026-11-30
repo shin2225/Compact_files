@@ -1,0 +1,60 @@
+# Compacter
+
+重複ファイルや不要なファイル（一時ファイルやキャッシュなど）を検出し、整理を**提案**するツールです。
+ファイルを変更するのは、内容を確認して承認したものだけです。完全に削除するには、さらに何段階もの確認が必要です。
+
+- 対応: Windows / Linux（macOS はできる範囲で）
+- 必要なもの: Python 3.10 以上（標準ライブラリだけで動きます）
+- 設計: [DESIGN.md](DESIGN.md)
+
+## 使い方
+
+1. 走査して提案を作る（読み取りだけで、ファイルは変更しません）
+
+```bash
+python -m compacter scan <フォルダ> -o plan.json
+```
+
+2. 提案を一覧で見る
+
+```bash
+python -m compacter show plan.json
+```
+
+3. 1件ずつ「何が・なぜ消えるか / 何が残るか」を確認して承認する
+
+```bash
+python -m compacter review plan.json
+```
+
+4. 何が起きるかだけを確認する（何も変更しません）
+
+```bash
+python -m compacter apply plan.json --dry-run
+```
+
+5. 承認したものを隔離フォルダへ移動する（バックアップの確認、一覧、件数の入力があります）
+
+```bash
+python -m compacter apply plan.json
+```
+
+6. 元に戻す
+
+```bash
+python -m compacter undo <フォルダ>/.compacter_quarantine/<日時>/manifest.json
+```
+
+7. 隔離したファイルを完全に削除する（元に戻せません。最後に `delete <フォルダ名>/<件数>` を正確に入力する必要があります）
+
+```bash
+python -m compacter purge <フォルダ>/.compacter_quarantine/<日時>/manifest.json
+```
+
+> 整理を実行する前に、対象フォルダのバックアップを取っておくことを強くおすすめします。
+
+## テスト
+
+```bash
+python -m unittest discover -s tests -t .
+```
