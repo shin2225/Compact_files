@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import confirm
-from .actions import apply_plan, load_manifest, purge, purge_candidates, undo
+from .actions import PlanError, apply_plan, load_manifest, plan_digest, purge, purge_candidates, undo
 from .confirm import items_from_plan
 from .config import load_config
 from .plan import build_plan, load_plan, save_plan
@@ -99,27 +99,41 @@ def cmd_review(a) -> int:
 
 
 def cmd_apply(a) -> int:
-    plan = load_plan(Path(a.plan))
-    items = items_from_plan(plan)
+    plan_path = Path(a.plan)
+    plan = load_plan(plan_path)
+    digest = plan_digest(plan)  # 確認中に plan が書き換えられたら実行しない
+    try:
+        items = items_from_plan(plan)
+    except PlanError as e:
+        print(f"plan に問題があるため、何もせずに中止しました: {e}")
+        return 1
     if not items:
         print("承認済みの提案がありません。先に review を実行してください。")
         return 1
+    quarantine = Path(a.quarantine) if a.quarantine else None
     if a.dry_run:
-        apply_plan(plan, quarantine=Path(a.quarantine) if a.quarantine else None,
-                   byte_compare=a.byte_compare, dry_run=True)
+        apply_plan(plan, quarantine=quarantine, byte_compare=a.byte_compare, dry_run=True)
         print("\n(dry-run) 何も変更していません。")
         return 0
     selected = confirm.run(items, action="隔離", reversible=True)
     if not selected:
         return 1
-    m = apply_plan(plan, quarantine=Path(a.quarantine) if a.quarantine else None,
-                   byte_compare=a.byte_compare, only={it["abs_path"] for it in selected})
-    print(f"\n隔離: {len(m['moved'])} 件 / スキップ: {len(m['skipped'])} 件")
+    try:
+        m = apply_plan(load_plan(plan_path), quarantine=quarantine, byte_compare=a.byte_compare,
+                       only={it["key"] for it in selected}, expected_digest=digest)
+    except PlanError as e:
+        print(f"何もせずに中止しました: {e}")
+        return 1
+    done = [x for x in m["moved"] if x["status"] == "done"]
+    print(f"\n隔離: {len(done)} 件 / スキップ: {len(m['skipped'])} 件 / 状態: {m['status']}")
+    problems = [x for x in m["moved"] if x["status"] not in {"done"}]
+    for x in problems:
+        print(f"  {x['status']}: {x['from']} {x.get('why', '')}")
     if m.get("manifest_path"):
         print("ファイルはまだ消えていません。隔離フォルダに移しただけです。")
         print(f"  元に戻す : python -m compacter undo \"{m['manifest_path']}\"")
         print(f"  完全削除 : python -m compacter purge \"{m['manifest_path']}\"（しばらく様子を見てからを推奨）")
-    return 0
+    return 0 if m["status"] in {"complete", "nothing"} else 2
 
 
 def cmd_undo(a) -> int:
@@ -130,7 +144,7 @@ def cmd_undo(a) -> int:
 
 def cmd_purge(a) -> int:
     m = load_manifest(Path(a.manifest))
-    ok, ng = purge_candidates(m)
+    ok, ng = purge_candidates(m, Path(a.manifest))
     for it in ng:
         print(f"削除しません: {it['to']}\n  理由: {it['why']}")
     if not ok:

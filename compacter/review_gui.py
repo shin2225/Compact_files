@@ -14,7 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import confirm, webbase
-from .actions import apply_plan, load_manifest, purge, purge_candidates, undo
+from .actions import PlanError, apply_plan, load_manifest, plan_digest, purge, purge_candidates, undo
 from .plan import load_plan, save_plan
 from .review import INFO_LABEL, KIND_LABEL, RISK_LABEL
 from .webbase import TokenHandler
@@ -37,7 +37,7 @@ def manifests(root: Path) -> list[dict]:
             m = load_manifest(mp)
         except (OSError, ValueError):
             continue
-        ok, ng = purge_candidates(m)
+        ok, ng = purge_candidates(m, mp)
         purged = {x["to"] for x in m.get("purged", [])}
         restorable = [x for x in m.get("moved", []) if x["to"] not in purged and Path(x["to"]).exists()]
         out.append({
@@ -70,13 +70,17 @@ class ReviewHandler(TokenHandler):
                 return self.html(PAGE)
             if self.route == "/api/plan":
                 plan = self._plan()
-                items = confirm.items_from_plan(plan)
+                try:
+                    items, plan_error = confirm.items_from_plan(plan), None
+                except PlanError as e:
+                    items, plan_error = [], str(e)
                 for it in items:
                     it["flagged"] = confirm.needs_individual(it)
                 return self.json({
                     "plan_path": str(self.plan_path), "root": plan["root"], "root_name": Path(plan["root"]).name,
                     "stats": plan["stats"], "proposals": plan["proposals"], "info": plan.get("info", []),
                     "large_files": plan.get("large_files", []), "approved_items": items,
+                    "plan_digest": plan_digest(plan), "plan_error": plan_error,
                     "labels": {"kind": KIND_LABEL, "risk": RISK_LABEL, "info": INFO_LABEL},
                 })
             if self.route == "/api/manifests":
@@ -109,17 +113,27 @@ class ReviewHandler(TokenHandler):
             if self.route == "/api/apply/preview":
                 # 実行前の検証だけ（dry-run）。何も変更しない
                 only = set(body.get("selected") or [])
-                m = apply_plan(plan, dry_run=True, only=only, out=lambda _: None)
-                return self.json({"skipped": [{"path": _rel(s["path"], root), "abs_path": s["path"], "why": s["why"]}
-                                              for s in m["skipped"]]})
+                m = apply_plan(plan, dry_run=True, only=only, expected_digest=body.get("plan_digest"),
+                               out=lambda _: None)
+                keys = {(s["id"], s["path"]): s for s in m["skipped"]}
+                skipped = [{"path": _rel(it["abs_path"], root), "key": it["key"], "why": keys[(it["id"], it["abs_path"])]["why"]}
+                           for it in confirm.items_from_plan(plan) if (it["id"], it["abs_path"]) in keys]
+                return self.json({"skipped": skipped})
 
             if self.route == "/api/apply":
+                if body.get("plan_digest") != plan_digest(plan):
+                    raise PlanError("確認を始めてから plan が変わっています（別の画面で承認を変えた可能性があります）。"
+                                    "もう一度最初から確認してください")
                 items = confirm.items_from_plan(plan)
-                selected = confirm.validate_web_confirmation(items, "abs_path", body, phrase=None)
+                selected = confirm.validate_web_confirmation(items, "key", body, phrase=None)
                 logs: list[str] = []
-                m = apply_plan(plan, only={it["abs_path"] for it in selected}, out=logs.append)
-                return self.json({"moved": len(m["moved"]), "skipped": m["skipped"],
-                                  "manifest": m.get("manifest_path"), "log": logs})
+                m = apply_plan(plan, only={it["key"] for it in selected}, expected_digest=body["plan_digest"],
+                               out=logs.append)
+                done = [x for x in m["moved"] if x["status"] == "done"]
+                problems = [{"path": _rel(x["from"], root), "status": x["status"], "why": x.get("why", "")}
+                            for x in m["moved"] if x["status"] != "done"]
+                return self.json({"moved": len(done), "skipped": m["skipped"], "problems": problems,
+                                  "status": m["status"], "manifest": m.get("manifest_path"), "log": logs})
 
             if self.route == "/api/undo":
                 mp = self._manifest_path(plan, body.get("manifest", ""))
@@ -132,7 +146,7 @@ class ReviewHandler(TokenHandler):
             if self.route == "/api/purge":
                 mp = self._manifest_path(plan, body.get("manifest", ""))
                 m = load_manifest(mp)
-                ok, _ = purge_candidates(m)
+                ok, _ = purge_candidates(m, mp)
                 items = confirm.items_from_manifest(m, ok)
                 n_sel = len(set(body.get("selected") or []))
                 selected = confirm.validate_web_confirmation(
@@ -273,8 +287,9 @@ function render() {
     el("span", {}, "提案 ", el("b", {}, String(PLAN.proposals.length)), " 件"),
     el("span", {}, "承認 ", el("b", {}, String(approved.length)), " 件 / ", el("b", {}, human(approved.reduce((a, p) => a + p.bytes_saved, 0)))),
     s.bytes_saved_compress_est ? el("span", {}, "圧縮の見込み 約 ", el("b", {}, human(s.bytes_saved_compress_est)), "（実行は未実装）") : null);
-  setStatus(`承認 ${PLAN.approved_items.length} ファイル（${human(PLAN.approved_items.reduce((a, i) => a + i.size, 0))}）`);
-  $("#applyBtn").disabled = !PLAN.approved_items.length;
+  if (PLAN.plan_error) setStatus("plan に問題があるため、隔離は実行できません: " + PLAN.plan_error, true);
+  else setStatus(`承認 ${PLAN.approved_items.length} ファイル（${human(PLAN.approved_items.reduce((a, i) => a + i.size, 0))}）`);
+  $("#applyBtn").disabled = !PLAN.approved_items.length || !!PLAN.plan_error;
 
   const kinds = [["all", "すべて"], ["duplicate", "重複"], ["junk", "不要ファイル"], ["obvious", "明らかに不要"], ["approved", "承認済み"]];
   $("#filters").replaceChildren(
@@ -376,7 +391,7 @@ function wizard({title, items, keyName, reversible, phraseFor, preview, submit, 
        el("button", {type: "button", onclick: () => $("#backupAdvice").replaceChildren(el("div", {class: "note-box"},
          el("b", {}, "先にバックアップを取りましょう。"), el("ul", {},
            el("li", {}, "外付けドライブやクラウドストレージへ対象フォルダをコピーする"),
-           el("li", {}, "Windows: 「ファイル履歴」やシステムの復元ポイント"),
+           el("li", {}, "Windows: 「ファイル履歴」（別のドライブに保存する設定にする）。システムの復元ポイントは個人のファイルを戻すものではないので、代わりになりません"),
            el("li", {}, "Linux: rsync -a <対象> <バックアップ先>/ 、btrfs / ZFS のスナップショット"),
            el("li", {}, "macOS: Time Machine")), "取り終えたら、もう一度この画面を開いてください。"))}, "まだ取っていない"),
        el("button", {type: "button", class: "primary", onclick: () => { st.backup = true; step2(); }}, "バックアップを取ってある")]);
@@ -386,7 +401,7 @@ function wizard({title, items, keyName, reversible, phraseFor, preview, submit, 
     frame(steps, 1, [el("p", {class: "hint"}, "実行前の検証をしています…")], [cancelBtn()]);
     if (preview) {
       try { st.skipped = (await preview(items.map(it => it[keyName]))).skipped || []; } catch (e) { st.skipped = []; }
-      for (const s of st.skipped) st.excluded.add(s.abs_path);
+      for (const s of st.skipped) st.excluded.add(s.key);
     }
     const list = selected();
     const total = list.reduce((a, it) => a + it.size, 0);
@@ -477,13 +492,16 @@ function wizard({title, items, keyName, reversible, phraseFor, preview, submit, 
   step1();
 }
 
-$("#applyBtn").onclick = () => wizard({
-  title: "承認したものを隔離する", items: PLAN.approved_items.map(it => ({...it, rel: rel(it.abs_path)})), keyName: "abs_path",
+let DIGEST = null;
+$("#applyBtn").onclick = () => { DIGEST = PLAN.plan_digest; wizard({
+  title: "承認したものを隔離する", items: PLAN.approved_items.map(it => ({...it, rel: rel(it.abs_path)})), keyName: "key",
   reversible: true, actionLabel: "隔離", phraseFor: null,
-  preview: sel => api("/api/apply/preview", {selected: sel}),
-  submit: async req => { const r = await api("/api/apply", req);
-    return {summary: `${r.moved} 件を隔離しました（スキップ ${r.skipped.length} 件）。まだ消えてはいません。「隔離フォルダ」タブから元に戻すか、完全に削除できます。`, log: r.log}; },
-});
+  preview: sel => api("/api/apply/preview", {selected: sel, plan_digest: DIGEST}),
+  submit: async req => { const r = await api("/api/apply", {...req, plan_digest: DIGEST});
+    const extra = r.problems.length ? el("div", {class: "danger-box"}, el("b", {}, `途中で止めました（状態: ${r.status}）。以降のファイルは処理していません。`),
+      el("ul", {}, ...r.problems.map(x => el("li", {}, `${x.path}: ${x.status} ${x.why}`)))) : null;
+    return {summary: `${r.moved} 件を隔離しました（スキップ ${r.skipped.length} 件）。まだ消えてはいません。「隔離フォルダ」タブから元に戻すか、完全に削除できます。`, extra, log: r.log}; },
+}); };
 
 // ---------- 隔離フォルダ ----------
 let QM = null;

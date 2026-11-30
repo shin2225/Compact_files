@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 shin2225
 """一時ディレクトリに作ったダミーファイルだけを使うテスト。"""
+import json
 import os
 import tempfile
 import time
@@ -8,7 +9,8 @@ import unittest
 from pathlib import Path
 
 from compacter import confirm
-from compacter.actions import apply_plan, load_manifest, purge, purge_candidates, undo
+from compacter.actions import (PlanError, apply_plan, item_key, load_manifest, plan_digest, purge,
+                               purge_candidates, undo, validate_plan)
 from compacter.config import Config, FolderRule, dumps, load_config, save_config
 from compacter.confirm import items_from_plan
 from compacter.review import bulk_obvious
@@ -131,18 +133,18 @@ class CompacterTest(unittest.TestCase):
     def test_purge_refuses_if_keep_gone(self):
         _, mpath = self._quarantined()
         (self.root / "photos/IMG_001.jpg").unlink()  # 残すはずのファイルが消えた
-        ok, ng = purge_candidates(load_manifest(mpath))
+        ok, ng = purge_candidates(load_manifest(mpath), mpath)
         dup_ng = [x for x in ng if x["kind"] == "duplicate"]
         self.assertEqual(len(dup_ng), 2)  # 唯一のコピーかもしれないので消さない
         self.assertFalse(any(x["kind"] == "duplicate" for x in ok))
 
     def test_purge_deletes_only_selected(self):
         _, mpath = self._quarantined()
-        ok, _ = purge_candidates(load_manifest(mpath))
+        ok, _ = purge_candidates(load_manifest(mpath), mpath)
         target = ok[0]["to"]
         self.assertEqual(purge(mpath, only={target}, out=lambda _: None), 1)
         self.assertFalse(Path(target).exists())
-        ok2, _ = purge_candidates(load_manifest(mpath))
+        ok2, _ = purge_candidates(load_manifest(mpath), mpath)
         self.assertEqual(len(ok2), len(ok) - 1)
 
     # --- モード ---
@@ -206,6 +208,130 @@ class CompacterTest(unittest.TestCase):
         self.assertEqual(n, len(approved))
         self.assertTrue(all(p["obvious"] and p["risk"] == "low" for p in approved))
         self.assertNotIn("notes.txt.swp", [Path(p["remove"][0]["path"]).name for p in approved])
+
+    # --- レビュー Issue #1 の P0 ---
+    def approved_dup_plan(self):
+        plan = self.plan()
+        for p in plan["proposals"]:
+            p["approved"] = p["kind"] == "duplicate"
+        return plan
+
+    def test_unknown_action_rejected_before_any_change(self):
+        for mutate in (lambda p: p.update(action="compress"), lambda p: p.pop("action"),
+                       lambda p: p.update(obvious=True), lambda p: p.update(keep=None)):
+            plan = self.approved_dup_plan()
+            mutate(next(p for p in plan["proposals"] if p["kind"] == "duplicate"))
+            with self.subTest(), self.assertRaises(PlanError):
+                apply_plan(plan, out=lambda _: None)
+            self.assertTrue((self.root / "photos/IMG_001 (1).jpg").exists())
+            self.assertFalse((self.root / ".compacter_quarantine").exists())
+
+    def test_same_file_in_two_proposals_rejected(self):
+        plan = self.approved_dup_plan()
+        d = next(p for p in plan["proposals"] if p["kind"] == "duplicate")
+        plan["proposals"].append({**d, "id": "dup-9999"})
+        with self.assertRaises(PlanError):
+            validate_plan(plan)
+
+    def test_keep_removed_elsewhere_rejected(self):
+        plan = self.approved_dup_plan()
+        d = next(p for p in plan["proposals"] if p["kind"] == "duplicate")
+        plan["proposals"].append({"id": "junk-9999", "kind": "junk", "action": "quarantine", "approved": True,
+                                  "remove": [d["keep"]], "keep": None, "reason": "", "risk": "low", "bytes_saved": 0})
+        with self.assertRaises(PlanError):
+            validate_plan(plan)
+
+    def test_plan_changed_after_confirmation_rejected(self):
+        plan = self.approved_dup_plan()
+        digest = plan_digest(plan)
+        plan["proposals"][-1]["approved"] = True  # 別の画面で承認が変わった
+        with self.assertRaises(PlanError):
+            apply_plan(plan, expected_digest=digest, out=lambda _: None)
+
+    def test_only_uses_item_key(self):
+        plan = self.approved_dup_plan()
+        d = next(p for p in plan["proposals"] if p["kind"] == "duplicate")
+        path = d["remove"][0]["path"]
+        m = apply_plan(plan, only={path}, out=lambda _: None)  # パスだけのキーは受け付けない
+        self.assertEqual(m["moved"], [])
+        m = apply_plan(plan, only={item_key(d["id"], "quarantine", path)}, out=lambda _: None)
+        self.assertEqual([x["from"] for x in m["moved"]], [path])
+
+    def test_replaced_file_with_same_size_and_mtime_is_skipped(self):
+        plan = self.approved_dup_plan()
+        target = self.root / "photos/IMG_001 (1).jpg"
+        st = os.stat(target)
+        data = target.read_bytes()
+        target.rename(self.root / "old_inode_keeper")  # 元の inode を生かしたままにして番号の使い回しを防ぐ
+        target.write_bytes(data)  # 中身・サイズ・mtime は同じで、実体（inode）だけが違う
+        os.utime(target, (st.st_atime, st.st_mtime))
+        m = apply_plan(plan, out=lambda _: None)
+        self.assertTrue(target.exists())
+        self.assertIn("別の実体", next(s["why"] for s in m["skipped"] if s["path"] == str(target)))
+
+    def test_symlinked_parent_is_skipped(self):
+        real = self.root / "real"
+        write(real / "x.tmp", b"tmp")
+        (self.root / "linkdir").symlink_to(real, target_is_directory=True)
+        plan = self.plan()
+        p0 = next(p for p in plan["proposals"] if p["remove"][0]["path"] == str(real / "x.tmp"))
+        p0["approved"] = True  # real/x.tmp の提案だけを承認し、パスをリンク経由に書き換える
+        bad = str(self.root / "linkdir/x.tmp")
+        p0["remove"][0] = {**p0["remove"][0], "path": bad}
+        m = apply_plan(plan, out=lambda _: None)
+        self.assertIn(bad, [s["path"] for s in m["skipped"]])
+        self.assertTrue((real / "x.tmp").exists())
+
+    def test_manifest_written_before_changes(self):
+        import compacter.actions as act
+        plan = self.approved_dup_plan()
+        orig = act._write_json
+        act._write_json = lambda *a, **k: (_ for _ in ()).throw(OSError("disk full"))
+        try:
+            with self.assertRaises(OSError):
+                apply_plan(plan, out=lambda _: None)
+        finally:
+            act._write_json = orig
+        self.assertTrue((self.root / "photos/IMG_001 (1).jpg").exists())  # 何も動いていない
+
+    def test_manifest_records_status_and_identity(self):
+        _, mpath = self._quarantined()
+        m = load_manifest(mpath)
+        self.assertEqual(m["status"], "complete")
+        self.assertTrue(all(x["status"] == "done" and x["to_ino"] and x["hash"] for x in m["moved"]))
+
+    def test_purge_refuses_legacy_manifest(self):
+        _, mpath = self._quarantined()
+        m = load_manifest(mpath)
+        m.pop("version")
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+        ok, ng = purge_candidates(load_manifest(mpath), mpath)
+        self.assertEqual(ok, [])
+        self.assertTrue(ng)
+
+    def test_purge_refuses_path_outside_quarantine(self):
+        _, mpath = self._quarantined()
+        m = load_manifest(mpath)
+        victim = self.root / "photos/IMG_001.jpg"
+        m["moved"][0]["to"] = str(victim)  # manifest が書き換えられて、隔離先の外を指す
+        mpath.write_text(json.dumps(m), encoding="utf-8")
+        ok, ng = purge_candidates(load_manifest(mpath), mpath)
+        self.assertNotIn(str(victim), [x["to"] for x in ok])
+        purge(mpath, only={str(victim)}, out=lambda _: None)
+        self.assertTrue(victim.exists())
+
+    def test_purge_refuses_replaced_quarantined_file(self):
+        _, mpath = self._quarantined()
+        m = load_manifest(mpath)
+        q = Path(m["moved"][0]["to"])
+        data = q.read_bytes()
+        q.rename(q.with_name("old_inode_keeper"))
+        q.write_bytes(data)  # 同じ内容でも、隔離したときの実体ではない
+        ok, ng = purge_candidates(load_manifest(mpath), mpath)
+        self.assertNotIn(str(q), [x["to"] for x in ok])
+
+    def test_backup_advice_has_no_restore_point_as_backup(self):
+        self.assertIn("代わりになりません", confirm.BACKUP_ADVICE)
 
 
 class ConfigTest(unittest.TestCase):

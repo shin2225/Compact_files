@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
+from .actions import item_key, validate_plan
 from .review import RISK_LABEL, human
 
 Ask = Callable[[str], str]
@@ -24,7 +25,8 @@ Out = Callable[[str], None]
 BACKUP_ADVICE = """\
   バックアップの例:
     - 外付けドライブやクラウドストレージへ対象フォルダをコピーする
-    - Windows: 「ファイル履歴」やシステムの復元ポイント
+    - Windows: 「ファイル履歴」（別のドライブに保存する設定にする）
+      ※ システムの復元ポイントは個人のファイルを戻すものではないので、バックアップの代わりになりません
     - Linux  : rsync -a <対象> <バックアップ先>/ 、btrfs/ZFS のスナップショット
     - macOS  : Time Machine
   バックアップを取ってから、もう一度実行してください。"""
@@ -148,7 +150,9 @@ def run(
 
 
 def items_from_plan(plan: dict) -> list[dict]:
-    """plan の承認済み提案を、確認フロー用の1ファイル1行の形にする。"""
+    """plan の承認済み提案を、確認フロー用の1ファイル1行の形にする。
+    矛盾のある plan は、確認を始める前に PlanError で拒否する。"""
+    validate_plan(plan)
     root = Path(plan["root"])
 
     def rel(p: str) -> str:
@@ -163,10 +167,11 @@ def items_from_plan(plan: dict) -> list[dict]:
             continue
         for r in p["remove"]:
             items.append({
+                "key": item_key(p["id"], p["action"], r["path"]),
                 "id": p["id"], "path": rel(r["path"]), "abs_path": r["path"], "size": r["size"],
                 "reason": p["reason"], "risk": p["risk"],
                 "keep": rel(p["keep"]["path"]) if p.get("keep") else None,
-                "action": p.get("action", "quarantine"), "obvious": p.get("obvious", False),
+                "action": p["action"], "obvious": bool(p.get("obvious")) and p["kind"] == "junk",
             })
     return items
 

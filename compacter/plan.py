@@ -24,14 +24,15 @@ from .duplicates import COPY_NAME, choose_keep, find_duplicates
 from .junk import classify
 from .scanner import FileInfo, scan
 
-PLAN_VERSION = 2
+PLAN_VERSION = 3
 COMPRESS_MIN_SIZE = 64 * 1024
 COMPRESS_MAX_ESTIMATES = 2000
 COMPRESS_WORTH_RATIO = 0.8  # 20% 以上縮みそうなら提案する
 
 
 def _entry(f: FileInfo, h: str | None = None) -> dict:
-    d = {"path": str(f.path), "size": f.size, "mtime": f.mtime}
+    # dev / ino は「走査したときと同じ実体か」を実行前に確かめるために使う
+    d = {"path": str(f.path), "size": f.size, "mtime": f.mtime, "dev": f.dev, "ino": f.inode}
     if h:
         d["hash"] = h
     return d

@@ -100,7 +100,8 @@ def bulk_obvious(
     out: Callable[[str], None] = print,
 ) -> int:
     """明らかに不要なもの（リスク低の不要ファイル）を、種類ごとにまとめて見せて一括で承認する。"""
-    items = [p for p in plan["proposals"] if p.get("obvious") and not p.get("approved")]
+    items = [p for p in plan["proposals"]
+             if p.get("obvious") and p.get("kind") == "junk" and not p.get("approved")]
     if not items:
         out("明らかに不要なものはありません。")
         return 0

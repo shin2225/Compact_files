@@ -163,9 +163,18 @@ flowchart LR
 | `undo` | manifest をもとに元の場所へ戻す | ― |
 | `purge` | 隔離済みのファイルを完全に削除する | **戻せない** |
 
+### 実行できる操作と plan の検証（レビュー Issue #1 の P0）
+- 実行できる (kind, action) は `ALLOWED_ACTIONS` の許可リスト（`junk/quarantine`、`duplicate/quarantine`、`duplicate/link`）だけ。未知・欠落・矛盾（同じファイルが複数の提案にある、残すファイルが別の提案で消される、「明らかに不要」が不要ファイル以外に付いている、など）があれば、`validate_plan()` が**何も変更する前に**拒否する。
+- 確認のキーは `item_key`（提案 ID・操作・パス）。CLI と GUI の両方で、確認を始めたときの plan のダイジェストと実行時のダイジェストを比べ、違えば実行しない。
+
 ### 実行直前の再検証
-- `apply` の直前: ファイルがあるか、サイズと mtime が同じか、重複なら再ハッシュして同じか、残すファイルがあるか、ハードリンクではないか。任意で1バイトずつ比較する（`--byte-compare`）。
-- `purge` の直前: 重複の場合は、**残すファイルがまだあり内容も同じ**ことを確かめる。確かめられなければ、隔離中のファイルが唯一のコピーかもしれないので削除しない。
+- `apply` の直前: 走査ルートの中にあるか、パスの途中にリンク（シンボリックリンクやジャンクション）がないか、**走査時と同じ実体か**（dev / inode。plan に記録）、サイズと mtime が同じか、重複なら再ハッシュして同じか、残すファイルがあるか、ハードリンクではないか。任意で1バイトずつ比較する（`--byte-compare`）。
+- 移動は**同じドライブ内の rename だけ**で行う（コピーして消す方法は使わない）。移動の直前と直後に実体 ID を確かめる。
+- `purge` の直前: 完了した隔離の記録であること、隔離フォルダの中にありパスの途中にリンクがないこと、**隔離したときと同じ実体とハッシュ**であることを確かめる。重複の場合は、**残すファイルがまだあり内容も同じ**ことも確かめる。どれかを確かめられなければ削除しない。旧形式の manifest は自動では削除しない。
+
+### 途中で失敗したときの記録（manifest version 2）
+- manifest を処理の前に作り、1件ごとに `pending → done / error / reverted / needs_check` を書き込む。書けなければ始めない。
+- 失敗したら以降の処理を止め、manifest の `status` を `stopped` にする。undo は `done` の記録だけを自動で戻し、それ以外は「要確認」として表示する。
 
 ### 確認フロー（`compacter/confirm.py`）
 破壊的な操作は何度確認してもよい、という方針で次の段階を踏む。どの段階でも中止でき、中止したら何も変更しない。
@@ -221,5 +230,5 @@ flowchart LR
 - reflink と hardlink による重複排除（ファイルを消さずに容量だけを減らす）
 - 内容に応じた可変長チャンク（FastCDC）による部分一致の検出
 - 類似ファイルの検出（テキストは MinHash / SimHash、画像は pHash）
-- 圧縮の実行（Windows: `compact.exe`、Linux: btrfs の zstd）。今は見積もりだけ。作業指示書: [docs/HANDOFF-compress.md](docs/HANDOFF-compress.md)（Codex のレビュー待ち）
+- 圧縮の実行（Windows: `compact.exe`、Linux: btrfs の zstd）。今は見積もりだけ。作業指示書: [docs/HANDOFF-compress.md](docs/HANDOFF-compress.md)（レビュー反映済み・実装待ち）
 - archive レベル2・3
