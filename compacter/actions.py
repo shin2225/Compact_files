@@ -112,16 +112,32 @@ def apply_plan(
                 out(f"スキップ [{p['id']}] {path_s}: {why}")
                 continue
             path = Path(path_s)
+            action = p.get("action", "quarantine")
             target = _quarantine_target(path, root, qdir)
-            out(f"{'(dry-run) ' if dry_run else ''}隔離 {path_s} -> {target}")
+            label = "隔離してハードリンクに置き換え" if action == "link" else "隔離"
+            out(f"{'(dry-run) ' if dry_run else ''}{label} {path_s} -> {target}")
+            orig_mode = None
             if not dry_run:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(str(path), str(target))
+                if action == "link":
+                    keep_p = Path(p["keep"]["path"])
+                    orig_mode = stat.S_IMODE(os.stat(keep_p).st_mode)
+                    try:
+                        os.link(keep_p, path)
+                        # 長期保存なので、うっかり書き換えて両方が変わらないよう読み取り専用にする
+                        os.chmod(keep_p, orig_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+                    except OSError as e:
+                        shutil.move(str(target), str(path))  # 失敗したら元に戻す
+                        manifest["skipped"].append({"id": p["id"], "path": path_s, "why": f"ハードリンクを作れない: {e}"})
+                        out(f"スキップ [{p['id']}] {path_s}: ハードリンクを作れない: {e}")
+                        continue
             src = next(r for r in p["remove"] if r["path"] == path_s)
             manifest["moved"].append({
-                "id": p["id"], "kind": p["kind"], "from": path_s, "to": str(target),
+                "id": p["id"], "kind": p["kind"], "action": action, "from": path_s, "to": str(target),
                 "size": src["size"], "hash": src.get("hash"),
                 "reason": p["reason"], "risk": p["risk"], "keep": p.get("keep"),
+                "keep_orig_mode": orig_mode, "obvious": p.get("obvious", False),
             })
     if not dry_run and manifest["moved"]:
         qdir.mkdir(parents=True, exist_ok=True)
@@ -150,11 +166,21 @@ def undo(manifest_path: Path, dry_run: bool = False, out=print) -> int:
         if not src.exists():
             out(f"スキップ: 隔離先にない {src}")
             continue
-        if dst.exists():
+        keep = item.get("keep")
+        is_our_link = (
+            item.get("action") == "link" and keep and dst.exists()
+            and Path(keep["path"]).exists() and os.path.samefile(dst, keep["path"])
+        )
+        if dst.exists() and not is_our_link:
             out(f"スキップ: 元の場所に既にファイルがある {dst}")
             continue
         out(f"{'(dry-run) ' if dry_run else ''}復元 {src} -> {dst}")
         if not dry_run:
+            if is_our_link:
+                # apply が作ったハードリンクを外す（中身は残すファイル側に残っている）
+                os.remove(dst)
+                if item.get("keep_orig_mode") is not None:
+                    os.chmod(keep["path"], item["keep_orig_mode"])
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
         restored += 1

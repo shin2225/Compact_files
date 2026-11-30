@@ -4,10 +4,17 @@
 ファイルを変更するのは、内容を確認して承認したものだけです。完全に削除するには、さらに何段階もの確認が必要です。
 
 - 対応: Windows / Linux（macOS はできる範囲で）
-- 必要なもの: Python 3.10 以上（標準ライブラリだけで動きます）
+- 必要なもの: Python 3.11 以上（標準ライブラリだけで動きます）
+- モード: active（よく使う） / recommended（おすすめ・中間） / archive（長期保存）をフォルダごとに設定します
 - 設計: [DESIGN.md](DESIGN.md)
 
 ## 使い方
+
+0. （任意）フォルダごとのモードを画面で設定する（`compacter.toml` が作られます）
+
+```bash
+python -m compacter gui
+```
 
 1. 走査して提案を作る（読み取りだけで、ファイルは変更しません）
 
@@ -21,11 +28,15 @@ python -m compacter scan <フォルダ> -o plan.json
 python -m compacter show plan.json
 ```
 
+大きいファイルの一覧だけを見るには `--large` を付けます。
+
 3. 1件ずつ「何が・なぜ消えるか / 何が残るか」を確認して承認する
 
 ```bash
-python -m compacter review plan.json
+python -m compacter review plan.json --obvious
 ```
+
+`--obvious` を付けると、明らかに不要なもの（一時ファイル、OS のメタデータ、キャッシュなど）を先にまとめて承認できます。
 
 4. 何が起きるかだけを確認する（何も変更しません）
 

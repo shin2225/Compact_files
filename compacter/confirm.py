@@ -42,15 +42,22 @@ def render_item(i: int, it: dict) -> list[str]:
         f"       理由       : {it.get('reason', '')}",
         f"       リスク     : {risk}",
     ]
-    if it.get("keep"):
+    if it.get("keep") and it.get("action") == "link":
+        lines.append(f"       代わりに残る: 同じ場所に {it['keep']} へのハードリンク（中身は同じ）")
+    elif it.get("keep"):
         lines.append(f"       代わりに残る: {it['keep']}")
+    elif it.get("obvious"):
+        lines.append("       代わりに残る: なし（明らかに不要なもの。必要になれば多くは自動で再生成される）")
     else:
         lines.append("       代わりに残る: なし（このファイルの内容は他に残りません）")
     return lines
 
 
 def needs_individual(it: dict) -> bool:
-    return it.get("risk") in {"medium", "high"} or not it.get("keep")
+    """1件ずつ確認するもの: リスクが中以上、または代わりに残るものがない（明らかに不要なものを除く）。"""
+    if it.get("risk") in {"medium", "high"}:
+        return True
+    return not it.get("keep") and not it.get("obvious")
 
 
 def run(
@@ -97,7 +104,7 @@ def run(
     selected = list(items)
     if flagged:
         _bar(out, f"ステップ3: 注意が必要な {len(flagged)} 件を1件ずつ確認")
-        out("  リスクが中以上のもの、または代わりに残るものがないものです。")
+        out("  リスクが中以上のもの、または代わりに残るものがないもの（明らかに不要なものを除く）です。")
         for i, it in enumerate(flagged, 1):
             out("")
             for line in render_item(i, it):
@@ -157,5 +164,6 @@ def items_from_plan(plan: dict) -> list[dict]:
                 "id": p["id"], "path": rel(r["path"]), "abs_path": r["path"], "size": r["size"],
                 "reason": p["reason"], "risk": p["risk"],
                 "keep": rel(p["keep"]["path"]) if p.get("keep") else None,
+                "action": p.get("action", "quarantine"), "obvious": p.get("obvious", False),
             })
     return items

@@ -8,8 +8,19 @@ from pathlib import Path
 from . import confirm
 from .actions import apply_plan, load_manifest, purge, purge_candidates, undo
 from .confirm import items_from_plan
+from .config import load_config
 from .plan import build_plan, load_plan, save_plan
-from .review import describe, human, interactive_review, summary
+from .review import (bulk_obvious, describe, describe_info, describe_large, human,
+                     interactive_review, summary)
+
+DEFAULT_CONFIG = "compacter.toml"
+
+
+def _config_path(a) -> Path | None:
+    if getattr(a, "config", None):
+        return Path(a.config)
+    p = Path(DEFAULT_CONFIG)
+    return p if p.exists() else None
 
 
 def _fix_console_encoding() -> None:
@@ -22,26 +33,46 @@ def _fix_console_encoding() -> None:
 
 
 def cmd_scan(a) -> int:
-    plan = build_plan(Path(a.root), prefer=[Path(p) for p in a.prefer],
+    cpath = _config_path(a)
+    cfg = load_config(cpath)
+    plan = build_plan(Path(a.root), config=cfg, prefer=[Path(p) for p in a.prefer],
                       include_junk=not a.no_junk, include_duplicates=not a.no_dup,
+                      include_compress=not a.no_compress,
                       recent_hours=a.recent_hours, min_dup_size=a.min_size)
     save_plan(plan, Path(a.out))
     st = plan["stats"]
-    print(f"走査: {st['files_scanned']} ファイル / 提案: {st['proposals']} 件 / "
+    print(f"設定: {cpath or f'なし（すべて {cfg.default_mode} モード）'}")
+    print(f"走査: {st['files_scanned']} ファイル（{human(st['total_size'])}） / 提案: {st['proposals']} 件 / "
           f"すべて承認した場合の削減: {human(st['bytes_saved_if_all'])}")
+    obvious = [p for p in plan["proposals"] if p.get("obvious")]
+    if obvious:
+        print(f"  うち明らかに不要なもの: {len(obvious)} 件 / {human(sum(p['bytes_saved'] for p in obvious))}")
+    if st["bytes_saved_compress_est"]:
+        print(f"圧縮の見積もり: 約 {human(st['bytes_saved_compress_est'])} 減（実行は未実装）")
     if plan["errors"]:
         print(f"読めなかったもの: {len(plan['errors'])} 件（plan の errors を参照）")
+    print()
+    print(describe_large({**plan, "large_files": plan["large_files"][:10]}))
+    print()
     print(f"提案を保存しました: {a.out}（ファイルは変更していません）")
     print("ヒント: 整理を実行する前に、対象フォルダのバックアップを取っておくと安心です。")
-    print(f"次: python -m compacter review {a.out}")
+    print(f"次: python -m compacter review {a.out} --obvious   （明らかに不要なものを一括で承認してから残りを確認）")
     return 0
 
 
 def cmd_show(a) -> int:
     plan = load_plan(Path(a.plan))
+    if a.large:
+        print(describe_large(plan))
+        return 0
+    print("■ 提案（削減量の大きい順）\n")
     for p in plan["proposals"]:
         mark = "✔ " if p.get("approved") else "  "
         print(mark + describe(p, plan["root"]).replace("\n", "\n  ") + "\n")
+    if plan.get("info"):
+        print("■ 情報（実行しないもの）\n")
+        for x in plan["info"]:
+            print(describe_info(x, plan["root"]) + "\n")
     print(summary(plan))
     return 0
 
@@ -50,7 +81,10 @@ def cmd_review(a) -> int:
     plan = load_plan(Path(a.plan))
     risks = set(a.risk.split(",")) if a.risk else None
     try:
-        interactive_review(plan, risk_filter=risks)
+        if a.obvious:
+            bulk_obvious(plan)
+            print()
+        interactive_review(plan, risk_filter=risks, skip_approved=a.obvious)
     finally:
         save_plan(plan, Path(a.plan))
     print(f"承認結果を保存しました: {a.plan}")
@@ -108,6 +142,7 @@ def cmd_purge(a) -> int:
         "path": f"{rel(it['from'])}（現在は隔離中: {it['to']}）", "to": it["to"],
         "size": it.get("size", 0), "reason": it.get("reason", ""), "risk": it.get("risk", "high"),
         "keep": rel(it["keep"]["path"]) if it.get("keep") else None,
+        "action": it.get("action", "quarantine"), "obvious": it.get("obvious", False),
     } for it in ok]
     selected = confirm.run(items, action="完全削除", reversible=False,
                            phrase=lambda n: f"delete {root.name}/{n}")
@@ -115,6 +150,23 @@ def cmd_purge(a) -> int:
         return 1
     n = purge(Path(a.manifest), only={it["to"] for it in selected})
     print(f"\n完全に削除しました: {n} 件")
+    return 0
+
+
+def cmd_gui(a) -> int:
+    from .gui import serve
+    serve(Path(a.config or DEFAULT_CONFIG), port=a.port, open_browser=not a.no_browser)
+    return 0
+
+
+def cmd_suggest(a) -> int:
+    from .suggest import suggest_mode
+    cfg = load_config(_config_path(a))
+    r = suggest_mode(Path(a.folder), cold_days=cfg.settings["cold_days"])
+    print(f"{r['path']}\n  推定: {r['mode']}")
+    for x in r["reasons"]:
+        print(f"  - {x}")
+    print("（提案です。設定するには gui を使うか、compacter.toml に書いてください）")
     return 0
 
 
@@ -130,16 +182,20 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--no-junk", action="store_true", help="不要ファイルの検出をしない")
     s.add_argument("--no-dup", action="store_true", help="重複の検出をしない")
     s.add_argument("--recent-hours", type=float, default=24.0, help="これより最近の更新はリスクを上げる")
-    s.add_argument("--min-size", type=int, default=1, help="重複検出の対象にする最小サイズ（バイト）")
+    s.add_argument("--min-size", type=int, default=None, help="重複を提案する最小サイズ（バイト。既定は設定ファイルの値）")
+    s.add_argument("--no-compress", action="store_true", help="圧縮の見積もりをしない")
+    s.add_argument("-c", "--config", help=f"設定ファイル（既定: カレントの {DEFAULT_CONFIG} があれば使う）")
     s.set_defaults(func=cmd_scan)
 
     s = sub.add_parser("show", help="提案を一覧表示する")
     s.add_argument("plan")
+    s.add_argument("--large", action="store_true", help="大きいファイルの一覧だけを表示する")
     s.set_defaults(func=cmd_show)
 
     s = sub.add_parser("review", help="提案を1件ずつ確認して承認する")
     s.add_argument("plan")
     s.add_argument("--risk", help="確認するリスクを絞る（例: low,medium）")
+    s.add_argument("--obvious", action="store_true", help="明らかに不要なものを先に一括で承認する")
     s.set_defaults(func=cmd_review)
 
     s = sub.add_parser("apply", help="承認済みの提案を再検証し、隔離フォルダへ移動する（undo で戻せる）")
@@ -157,6 +213,17 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("purge", help="隔離済みのファイルを完全に削除する（元に戻せない。何段階も確認する）")
     s.add_argument("manifest")
     s.set_defaults(func=cmd_purge)
+
+    s = sub.add_parser("gui", help="設定ファイル（compacter.toml）を画面で編集する")
+    s.add_argument("-c", "--config", help=f"設定ファイル（既定: {DEFAULT_CONFIG}）")
+    s.add_argument("--port", type=int, default=0, help="待ち受けるポート（既定: 空いているもの）")
+    s.add_argument("--no-browser", action="store_true", help="ブラウザを自動で開かない")
+    s.set_defaults(func=cmd_gui)
+
+    s = sub.add_parser("suggest", help="フォルダの使われ方からモードを推定する")
+    s.add_argument("folder")
+    s.add_argument("-c", "--config")
+    s.set_defaults(func=cmd_suggest)
 
     a = ap.parse_args(argv)
     return a.func(a)

@@ -30,13 +30,16 @@ def _rel(path: str, root: str) -> str:
 def describe(p: dict, root: str) -> str:
     lines = [
         f"[{p['id']}] {KIND_LABEL.get(p['kind'], p['kind'])}"
-        f"  リスク: {RISK_LABEL.get(p['risk'], p['risk'])}  削減: {human(p['bytes_saved'])}",
+        f"  モード: {p.get('mode', '-')}  リスク: {RISK_LABEL.get(p['risk'], p['risk'])}"
+        f"  削減: {human(p['bytes_saved'])}" + ("  ★明らかに不要" if p.get("obvious") else ""),
     ]
     for i, r in enumerate(p["remove"]):
         head = "  消えるもの:" if i == 0 else "            "
         lines.append(f"{head} {_rel(r['path'], root)}  ({human(r['size'])})")
     lines.append(f"  理由      : {p['reason']}")
-    if p["keep"]:
+    if p["keep"] and p.get("action") == "link":
+        lines.append(f"  残るもの  : 同じ場所に {_rel(p['keep']['path'], root)} へのハードリンク（中身は同じ）")
+    elif p["keep"]:
         lines.append(f"  残るもの  : {_rel(p['keep']['path'], root)}")
     else:
         lines.append("  残るもの  : なし（このファイルは隔離されます。undo で元に戻せます）")
@@ -57,11 +60,14 @@ def interactive_review(
     ask: Callable[[str], str] = input,
     out: Callable[[str], None] = print,
     risk_filter: set[str] | None = None,
+    skip_approved: bool = False,
 ) -> dict:
     root = plan["root"]
-    targets = [p for p in plan["proposals"] if risk_filter is None or p["risk"] in risk_filter]
+    targets = [p for p in plan["proposals"]
+               if (risk_filter is None or p["risk"] in risk_filter)
+               and not (skip_approved and p.get("approved"))]
     out(f"走査ルート: {root}")
-    out(f"確認する提案: {len(targets)} 件（y=承認 / n=却下 / a=残りすべて承認 / s=残りすべて却下 / q=中断）\n")
+    out(f"確認する提案: {len(targets)} 件・削減量の大きい順（y=承認 / n=却下 / a=残りすべて承認 / s=残りすべて却下 / q=中断）\n")
     approve_rest: bool | None = None
     for p in targets:
         out(describe(p, root))
@@ -84,3 +90,62 @@ def interactive_review(
         out("")
     out(summary(plan))
     return plan
+
+
+def bulk_obvious(
+    plan: dict,
+    ask: Callable[[str], str] = input,
+    out: Callable[[str], None] = print,
+) -> int:
+    """明らかに不要なもの（リスク低の不要ファイル）を、種類ごとにまとめて見せて一括で承認する。"""
+    items = [p for p in plan["proposals"] if p.get("obvious") and not p.get("approved")]
+    if not items:
+        out("明らかに不要なものはありません。")
+        return 0
+    by_rule: dict[str, list[dict]] = {}
+    for p in items:
+        by_rule.setdefault(p.get("rule", "?"), []).append(p)
+    out("明らかに不要なもの（リスク低・最近使われていない）:")
+    for rule, ps in sorted(by_rule.items(), key=lambda kv: -sum(p["bytes_saved"] for p in kv[1])):
+        out(f"\n  ■ {rule}: {len(ps)} 件 / {human(sum(p['bytes_saved'] for p in ps))}")
+        out(f"    理由: {ps[0]['reason']}")
+        for p in ps[:5]:
+            out(f"    - {_rel(p['remove'][0]['path'], plan['root'])}")
+        if len(ps) > 5:
+            out(f"    …ほか {len(ps) - 5} 件（show で全件を確認できます）")
+    total = sum(p["bytes_saved"] for p in items)
+    ans = ask(f"\n  これら {len(items)} 件（{human(total)}）をまとめて承認しますか? [yes/no] ").strip().lower()
+    if ans not in {"yes", "y"}:
+        out("承認しませんでした。")
+        return 0
+    for p in items:
+        p["approved"] = True
+    out(f"{len(items)} 件を承認しました（まだ何も変更していません。apply で隔離されます）。")
+    return len(items)
+
+
+INFO_LABEL = {
+    "duplicate-cross-mode": "モードをまたぐ重複（どちらも消さない）",
+    "duplicate-keep-both": "まとめないほうがよい重複",
+    "duplicate-other-volume": "別ドライブの重複",
+    "compress": "圧縮の見積もり（実行は未実装）",
+}
+
+
+def describe_info(x: dict, root: str) -> str:
+    head = f"[{INFO_LABEL.get(x['kind'], x['kind'])}]"
+    if x["kind"] == "compress":
+        return (f"{head} {_rel(x['dir'], root)}  モード: {x['mode']}\n"
+                f"  {x['reason']}  約 {human(x['bytes_saved_est'])} 減 / 方式の目安: {x['method']}")
+    lines = [f"{head} {human(x['size'])} × {len(x['files'])}"]
+    lines += [f"  - {_rel(f, root)}" for f in x["files"]]
+    lines.append(f"  {x['reason']}")
+    return "\n".join(lines)
+
+
+def describe_large(plan: dict) -> str:
+    lines = ["大きいファイル（効果の大きいものから見るための一覧）:"]
+    for i, f in enumerate(plan.get("large_files", []), 1):
+        flags = f"  [{', '.join(f['flags'])}]" if f["flags"] else ""
+        lines.append(f"  {i:>3}. {human(f['size']):>9}  {_rel(f['path'], plan['root'])}  ({f['mode']}){flags}")
+    return "\n".join(lines)

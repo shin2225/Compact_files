@@ -7,7 +7,9 @@ from pathlib import Path
 
 from compacter import confirm
 from compacter.actions import apply_plan, load_manifest, purge, purge_candidates, undo
+from compacter.config import Config, FolderRule, dumps, load_config, save_config
 from compacter.confirm import items_from_plan
+from compacter.review import bulk_obvious
 from compacter.plan import build_plan
 from compacter.review import interactive_review
 
@@ -27,7 +29,7 @@ class CompacterTest(unittest.TestCase):
         big = os.urandom(300_000)
         write(self.root / "photos/IMG_001.jpg", big)
         write(self.root / "photos/IMG_001 (1).jpg", big)
-        write(self.root / "backup/deep/IMG_001.jpg", big)
+        write(self.root / "other/deep/IMG_001.jpg", big)
         # 先頭と末尾は同じで中央だけ違う → 部分ハッシュでは区別できず、全体ハッシュで区別される
         mid = bytearray(big)
         mid[150_000] ^= 0xFF
@@ -52,13 +54,13 @@ class CompacterTest(unittest.TestCase):
         self.assertEqual(Path(d["keep"]["path"]), self.root / "photos/IMG_001.jpg")
         removed = {Path(r["path"]) for r in d["remove"]}
         self.assertEqual(removed, {self.root / "photos/IMG_001 (1).jpg",
-                                   self.root / "backup/deep/IMG_001.jpg"})
+                                   self.root / "other/deep/IMG_001.jpg"})
         self.assertEqual(d["bytes_saved"], 600_000)
 
     def test_prefer(self):
-        d = [p for p in self.plan(prefer=[self.root / "backup"])["proposals"]
+        d = [p for p in self.plan(prefer=[self.root / "other"])["proposals"]
              if p["kind"] == "duplicate"][0]
-        self.assertEqual(Path(d["keep"]["path"]), self.root / "backup/deep/IMG_001.jpg")
+        self.assertEqual(Path(d["keep"]["path"]), self.root / "other/deep/IMG_001.jpg")
 
     def test_hardlinks_not_duplicates(self):
         os.link(self.root / "photos/IMG_002.jpg", self.root / "photos/IMG_002_link.jpg")
@@ -140,6 +142,86 @@ class CompacterTest(unittest.TestCase):
         self.assertFalse(Path(target).exists())
         ok2, _ = purge_candidates(load_manifest(mpath))
         self.assertEqual(len(ok2), len(ok) - 1)
+
+    # --- モード ---
+    def cfg(self, *rules, default="active"):
+        return Config(default_mode=default, folders=[FolderRule(str(self.root / p), m) for p, m in rules])
+
+    def test_backup_like_duplicates_are_info_only(self):
+        big = (self.root / "photos/IMG_001.jpg").read_bytes()
+        write(self.root / "backup/IMG_001.jpg", big)
+        plan = self.plan()
+        dup_files = {r["path"] for p in plan["proposals"] if p["kind"] == "duplicate" for r in p["remove"]}
+        self.assertFalse(any("backup" in f for f in dup_files))
+        self.assertTrue(any(x["kind"] == "duplicate-keep-both" for x in plan["info"]))
+
+    def test_cross_mode_duplicates_keep_both(self):
+        plan = self.plan(config=self.cfg(("other", "archive")))
+        self.assertTrue(any(x["kind"] == "duplicate-cross-mode" for x in plan["info"]))
+        dups = [p for p in plan["proposals"] if p["kind"] == "duplicate"]
+        # archive 側（other/）は消さない。active 側の中の重複（IMG_001 (1).jpg）だけが提案される
+        removed = {Path(r["path"]) for p in dups for r in p["remove"]}
+        self.assertEqual(removed, {self.root / "photos/IMG_001 (1).jpg"})
+        self.assertEqual(Path(dups[0]["keep"]["path"]), self.root / "photos/IMG_001.jpg")
+
+    def test_archive_links_and_undo(self):
+        a = self.root / "arch"
+        big = os.urandom(50_000)
+        write(a / "2024/x.bin", big)
+        write(a / "2025/x.bin", big)
+        plan = self.plan(config=self.cfg(("arch", "archive")))
+        d = [p for p in plan["proposals"] if p["kind"] == "duplicate" and p["mode"] == "archive"]
+        self.assertEqual(len(d), 1)
+        self.assertEqual(d[0]["action"], "link")
+        d[0]["approved"] = True
+        m = apply_plan(plan, out=lambda _: None)
+        self.assertTrue(os.path.samefile(a / "2024/x.bin", a / "2025/x.bin"))  # パスは両方残る
+        self.assertFalse(os.access(a / "2024/x.bin", os.W_OK) and os.geteuid() != 0)
+        self.assertEqual(undo(Path(m["manifest_path"]), out=lambda _: None), 1)
+        self.assertFalse(os.path.samefile(a / "2024/x.bin", a / "2025/x.bin"))
+        self.assertEqual((a / "2025/x.bin").read_bytes(), big)
+
+    def test_compress_estimate_only_outside_active(self):
+        write(self.root / "logs/app.log", b"INFO hello world\n" * 20000, age_hours=24 * 400)
+        self.assertFalse([x for x in self.plan()["info"] if x["kind"] == "compress"])
+        plan = self.plan(config=self.cfg(("logs", "recommended")))
+        c = [x for x in plan["info"] if x["kind"] == "compress"]
+        self.assertEqual(len(c), 1)
+        self.assertGreater(c[0]["bytes_saved_est"], 0)
+
+    def test_large_files_sorted(self):
+        sizes = [f["size"] for f in self.plan()["large_files"]]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+
+    def test_proposals_sorted_by_savings(self):
+        saved = [p["bytes_saved"] for p in self.plan()["proposals"]]
+        self.assertEqual(saved, sorted(saved, reverse=True))
+
+    def test_bulk_obvious(self):
+        plan = self.plan()
+        n = bulk_obvious(plan, ask=lambda _: "yes", out=lambda _: None)
+        approved = [p for p in plan["proposals"] if p.get("approved")]
+        self.assertEqual(n, len(approved))
+        self.assertTrue(all(p["obvious"] and p["risk"] == "low" for p in approved))
+        self.assertNotIn("notes.txt.swp", [Path(p["remove"][0]["path"]).name for p in approved])
+
+
+class ConfigTest(unittest.TestCase):
+    def test_roundtrip_and_deepest_match(self):
+        with tempfile.TemporaryDirectory() as td:
+            c = Config(default_mode="recommended", folders=[
+                FolderRule(f"{td}/a", "archive", 1, 'メモ "引用"'), FolderRule(f"{td}/a/b", "active")])
+            p = Path(td) / "compacter.toml"
+            save_config(c, p)
+            c2 = load_config(p)
+            self.assertEqual(c2.to_dict(), c.to_dict())
+            self.assertEqual(c2.mode_for(Path(td) / "a/x")[0], "archive")
+            self.assertEqual(c2.mode_for(Path(td) / "a/b/y")[0], "active")
+            self.assertEqual(c2.mode_for(Path(td) / "ab")[0], "recommended")  # 前方一致の誤判定をしない
+
+    def test_invalid_mode_rejected(self):
+        with self.assertRaises(ValueError):
+            dumps(Config(default_mode="aggressive"))
 
 
 class ConfirmFlowTest(unittest.TestCase):

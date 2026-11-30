@@ -1,17 +1,31 @@
-"""scan の結果から提案（plan）を作り、JSON で保存・読み込みする。ファイルは変更しない。"""
+"""scan の結果から提案（plan）を作り、JSON で保存・読み込みする。ファイルは変更しない。
+
+plan の中身:
+    proposals   : 実行できる提案（review で承認し、apply で処理する）。削減量の大きい順
+    info        : 実行しない情報（モードをまたぐ重複、まとめないほうがよい重複、圧縮の見積もり）
+    large_files : 大きいファイルの一覧（まずここから見ると効果が大きい）
+"""
 from __future__ import annotations
 
 import json
 import os
 import tempfile
+import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .duplicates import choose_keep, find_duplicates
+from .compress import algorithm_hint, estimate_ratio
+from .config import Config
+from .context import TAG_LABEL, tags_for
+from .duplicates import COPY_NAME, choose_keep, find_duplicates
 from .junk import classify
 from .scanner import FileInfo, scan
 
-PLAN_VERSION = 1
+PLAN_VERSION = 2
+COMPRESS_MIN_SIZE = 64 * 1024
+COMPRESS_MAX_ESTIMATES = 2000
+COMPRESS_WORTH_RATIO = 0.8  # 20% 以上縮みそうなら提案する
 
 
 def _entry(f: FileInfo, h: str | None = None) -> dict:
@@ -21,55 +35,179 @@ def _entry(f: FileInfo, h: str | None = None) -> dict:
     return d
 
 
+def _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, info, n) -> int:
+    """同じ側（archive 内、または archive 以外）の重複グループについて提案を作る。"""
+    modes = {mode_of(f.path)[0] for f in group}
+    keep = choose_keep(group, root, prefer or [])
+    others = sorted((f for f in group if f is not keep), key=lambda f: str(f.path))
+    base = {"hash": h, "size": size, "files": [str(f.path) for f in group]}
+
+    if modes == {"archive"}:
+        # 長期保存は書き換えないので、ハードリンクで実体を共有し読み取り専用にする
+        same_dev = [f for f in others if f.dev == keep.dev]
+        if not same_dev:
+            info.append({**base, "kind": "duplicate-other-volume",
+                         "reason": "別のドライブにあるため、実体を共有できません"})
+            return n
+        n += 1
+        proposals.append({
+            "id": f"dup-{n:04d}", "kind": "duplicate", "action": "link", "mode": "archive",
+            "remove": [_entry(f, h) for f in same_dev], "keep": _entry(keep, h),
+            "reason": f"内容が完全に一致（blake2b: {h[:12]}…）。パスは残したまま、実体を1つにまとめます（ハードリンク・読み取り専用）",
+            "risk": "low", "bytes_saved": size * len(same_dev), "obvious": False, "approved": False,
+        })
+        return n
+
+    # active / recommended
+    if size < min_dup:
+        return n
+    tags = set().union(*(tags_for(f.path, root) for f in group))
+    if tags & {"backup-like", "project"}:
+        why = "、".join(TAG_LABEL[t] for t in sorted(tags & {"backup-like", "project"}))
+        info.append({**base, "kind": "duplicate-keep-both", "tags": sorted(tags),
+                     "reason": f"{why}にあるため、まとめないほうがよい重複として扱います（提案しません）"})
+        return n
+    names_similar = all(f.path.name == keep.path.name or COPY_NAME.search(f.path.name) for f in others)
+    if "sync" in tags:
+        risk = "high"
+    elif modes == {"recommended"} and names_similar:
+        risk = "low"
+    else:
+        risk = "medium"  # active は1件ずつ確認する
+    reason = f"残すファイルと内容が完全に一致（blake2b: {h[:12]}…）"
+    if not names_similar:
+        reason += "。ただし名前が違うため、別の用途のコピーかもしれません"
+    if "sync" in tags:
+        reason += "。" + TAG_LABEL["sync"]
+    n += 1
+    proposals.append({
+        "id": f"dup-{n:04d}", "kind": "duplicate", "action": "quarantine",
+        "mode": "/".join(sorted(modes)), "tags": sorted(tags),
+        "remove": [_entry(f, h) for f in others], "keep": _entry(keep, h),
+        "reason": reason, "risk": risk, "bytes_saved": size * len(others),
+        "obvious": False, "approved": False,
+    })
+    return n
+
+
+def _pct(x: float) -> str:
+    return "99% 以上" if x > 0.99 else f"{100 * x:.0f}%"
+
+
 def build_plan(
     root: Path,
+    config: Config | None = None,
     prefer: list[Path] | None = None,
     include_junk: bool = True,
     include_duplicates: bool = True,
+    include_compress: bool = True,
     recent_hours: float = 24.0,
-    min_dup_size: int = 1,
+    min_dup_size: int | None = None,
 ) -> dict:
     root = root.resolve()
+    cfg = config or Config()
+    st = cfg.settings
+    min_dup = st["min_dup_size"] if min_dup_size is None else min_dup_size
+    now = time.time()
     res = scan(root)
     errors = list(res.errors)
     proposals: list[dict] = []
+    info: list[dict] = []
     junk_paths: set[Path] = set()
+    dup_paths: dict[Path, str] = {}
+    mode_cache: dict[Path, tuple[str, int, str | None]] = {}
 
+    def mode_of(p: Path):
+        if p not in mode_cache:
+            mode_cache[p] = cfg.mode_for(p)
+        return mode_cache[p]
+
+    # --- 不要ファイル ---
     if include_junk:
-        by_rule: dict[tuple[str, str], list[tuple[FileInfo, str]]] = {}
-        for f in res.files:
-            rel = f.path.relative_to(root)
-            c = classify(f, recent_hours * 3600, rel_parts=rel.parts)
+        n = 0
+        for f in sorted(res.files, key=lambda f: -f.size):
+            c = classify(f, recent_hours * 3600, now=now, rel_parts=f.path.relative_to(root).parts)
             if c is None:
                 continue
             rule, reason, risk = c
             junk_paths.add(f.path)
-            by_rule.setdefault((rule.name, risk), []).append((f, reason))
-        n = 0
-        for (rule_name, risk), items in sorted(by_rule.items()):
-            for f, reason in sorted(items, key=lambda x: str(x[0].path)):
-                n += 1
-                proposals.append({
-                    "id": f"junk-{n:04d}", "kind": "junk", "rule": rule_name,
-                    "remove": [_entry(f)], "keep": None,
-                    "reason": reason, "risk": risk, "bytes_saved": f.size,
-                    "approved": False,
-                })
-
-    if include_duplicates:
-        # 不要ファイルとして提案済みのものは重複検出から外す（二重提案を避ける）
-        candidates = [f for f in res.files if f.path not in junk_paths]
-        groups = find_duplicates(candidates, errors, min_size=min_dup_size)
-        for i, (h, group) in enumerate(groups, 1):
-            keep = choose_keep(group, root, prefer or [])
-            remove = sorted((f for f in group if f is not keep), key=lambda f: str(f.path))
+            n += 1
             proposals.append({
-                "id": f"dup-{i:04d}", "kind": "duplicate",
-                "remove": [_entry(f, h) for f in remove], "keep": _entry(keep, h),
-                "reason": f"残すファイルと内容が完全に一致（blake2b: {h[:12]}…）",
-                "risk": "low", "bytes_saved": keep.size * len(remove),
+                "id": f"junk-{n:04d}", "kind": "junk", "action": "quarantine", "rule": rule.name,
+                "mode": mode_of(f.path)[0], "remove": [_entry(f)], "keep": None,
+                "reason": reason, "risk": risk, "bytes_saved": f.size,
+                # 明らかに不要: リスクが低く、最近使われていない（一括処理の対象）
+                "obvious": risk == "low",
                 "approved": False,
             })
+
+    # --- 重複 ---
+    if include_duplicates:
+        candidates = [f for f in res.files if f.path not in junk_paths]
+        groups = find_duplicates(candidates, errors, min_size=1)
+        n = 0
+        for h, full_group in groups:
+            for f in full_group:
+                dup_paths[f.path] = h
+            size = full_group[0].size
+            in_archive = [f for f in full_group if mode_of(f.path)[0] == "archive"]
+            outside = [f for f in full_group if mode_of(f.path)[0] != "archive"]
+            if in_archive and outside:
+                # モードをまたぐ関係はどちらも消さない。各側の中の重複は、それぞれ下で扱う
+                info.append({"hash": h, "size": size, "files": [str(f.path) for f in full_group],
+                             "kind": "duplicate-cross-mode",
+                             "reason": "archive と他のモードの両方にある重複。バックアップが機能している状態なので、"
+                                       "両側に少なくとも1つずつ残します"})
+            for group in (in_archive, outside):
+                if len(group) < 2:
+                    continue
+                n = _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, info, n)
+
+    # --- 圧縮の見積もり（recommended / archive のみ。実行は次の段階） ---
+    compress_est: dict[Path, float] = {}
+    if include_compress:
+        cold = st["cold_days"] * 86400
+        cands = []
+        for f in res.files:
+            mode = mode_of(f.path)[0]
+            if mode == "active" or f.size < COMPRESS_MIN_SIZE or f.path in junk_paths:
+                continue
+            if mode == "recommended" and now - f.mtime < cold:
+                continue
+            cands.append((f, mode))
+        cands.sort(key=lambda x: -x[0].size)
+        by_dir: dict[tuple[Path, str], list[tuple[FileInfo, float]]] = defaultdict(list)
+        for f, mode in cands[:COMPRESS_MAX_ESTIMATES]:
+            r = estimate_ratio(f.path)
+            if r is not None:
+                compress_est[f.path] = r
+                if r <= COMPRESS_WORTH_RATIO:
+                    by_dir[(f.path.parent, mode)].append((f, r))
+        for (d, mode), items in by_dir.items():
+            total = sum(f.size for f, _ in items)
+            saved = int(sum(f.size * (1 - r) for f, r in items))
+            info.append({
+                "kind": "compress", "dir": str(d), "mode": mode, "files": len(items),
+                "size": total, "bytes_saved_est": saved, "method": algorithm_hint(mode),
+                "reason": f"{len(items)} ファイルが平均 {_pct(saved / total)} 縮む見込み（先頭 1 MB での推定）",
+            })
+
+    proposals.sort(key=lambda p: -p["bytes_saved"])
+    info.sort(key=lambda x: -(x.get("bytes_saved_est") or x.get("size", 0) * (len(x.get("files", [])) or 1)))
+
+    # --- 大きいファイルの一覧 ---
+    large = []
+    for f in sorted(res.files, key=lambda f: -f.size)[: st["large_top"]]:
+        flags = []
+        if f.path in dup_paths:
+            flags.append("重複あり")
+        if f.path in junk_paths:
+            flags.append("不要ファイル候補")
+        r = compress_est.get(f.path)
+        if r is not None and r <= COMPRESS_WORTH_RATIO:
+            flags.append(f"圧縮で約 {_pct(1 - r)} 減")
+        large.append({"path": str(f.path), "size": f.size, "mtime": f.mtime,
+                      "mode": mode_of(f.path)[0], "flags": flags})
 
     return {
         "version": PLAN_VERSION,
@@ -77,18 +215,22 @@ def build_plan(
         "created_at": datetime.now(timezone.utc).isoformat(),
         "stats": {
             "files_scanned": len(res.files),
+            "total_size": sum(f.size for f in res.files),
             "proposals": len(proposals),
             "bytes_saved_if_all": sum(p["bytes_saved"] for p in proposals),
+            "bytes_saved_compress_est": sum(x.get("bytes_saved_est", 0) for x in info if x["kind"] == "compress"),
         },
         "errors": [{"path": str(p), "error": e} for p, e in errors],
         "proposals": proposals,
+        "info": info,
+        "large_files": large,
     }
 
 
 def save_plan(plan: dict, path: Path) -> None:
     """途中で失敗しても plan が壊れないよう、一時ファイルに書いてから置き換える。"""
-    path = Path(path)
-    fd, tmp = tempfile.mkstemp(dir=path.parent or ".", prefix=".plan-", suffix=".json")
+    path = Path(path).resolve()
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".plan-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
@@ -98,5 +240,5 @@ def load_plan(path: Path) -> dict:
     with open(path, encoding="utf-8") as f:
         plan = json.load(f)
     if plan.get("version") != PLAN_VERSION:
-        raise ValueError(f"未対応の plan バージョン: {plan.get('version')}")
+        raise ValueError(f"未対応の plan バージョン: {plan.get('version')}（scan をやり直してください）")
     return plan
