@@ -7,7 +7,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import confirm
+from . import ALPHA_NOTICE, __version__, confirm
 from .actions import (PlanError, apply_plan, load_manifest, manifest_digest, plan_digest, purge,
                       purge_candidates, undo)
 from .confirm import items_from_plan
@@ -187,7 +187,8 @@ def cmd_suggest(a) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     _fix_console_encoding()
-    ap = argparse.ArgumentParser(prog="compacter", description="重複・不要ファイルの検出と、確認したうえでの整理")
+    ap = argparse.ArgumentParser(prog="compacter", description=f"重複・不要ファイルの検出と、確認したうえでの整理（{__version__} / alpha 版）")
+    ap.add_argument("--version", action="version", version=f"compacter {__version__}（alpha 版）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("scan", help="走査して提案を作る（読み取りのみ）")
@@ -244,4 +245,6 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_suggest)
 
     a = ap.parse_args(argv)
+    if a.cmd in {"scan", "apply", "undo", "purge"}:
+        print(ALPHA_NOTICE + "\n")
     return a.func(a)

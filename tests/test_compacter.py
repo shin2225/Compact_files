@@ -513,6 +513,17 @@ class ConfirmFlowTest(unittest.TestCase):
         self.assertEqual(self.run_flow(["yes", "yes", "yes", "3"]), [])
 
 
+class VersionTest(unittest.TestCase):
+    def test_alpha_is_marked(self):
+        import compacter
+        from compacter.gui import PAGE as CONFIG_PAGE
+        from compacter.review_gui import PAGE as REVIEW_PAGE
+        self.assertRegex(compacter.__version__, r"a\d+$")  # PEP 440 の alpha 版
+        self.assertEqual(compacter.STAGE, "alpha")
+        self.assertIn('class="alpha"', CONFIG_PAGE)
+        self.assertIn('class="alpha"', REVIEW_PAGE)
+
+
 if __name__ == "__main__":
     unittest.main()
 

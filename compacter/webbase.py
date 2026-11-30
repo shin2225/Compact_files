@@ -81,6 +81,8 @@ def serve(handler_cls: type[TokenHandler], port: int, open_browser: bool, title:
 
 # 共通の見た目（色はトークンで定義し、ライト・ダークの両方に対応）
 BASE_CSS = r"""[hidden] { display: none !important; }
+.alpha { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; vertical-align: middle;
+  color: var(--warn); border: 1px solid var(--warn); border-radius: 4px; padding: 1px 6px; margin-left: 6px; }
 /* 左に設定の編集、右に保存される compacter.toml のプレビュー。狭い画面では縦に並ぶ */
 :root {
   --bg: #f5f6f4; --surface: #ffffff; --fg: #1d2421; --muted: #5e6b65; --line: #d9dfdb;

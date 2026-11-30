@@ -107,7 +107,7 @@ _PAGE = r"""<!doctype html>
 </head>
 <body>
 <header>
-  <h1>Compacter 設定</h1>
+  <h1>Compacter 設定 <span class="alpha" title="alpha 版です。仕様や記録の形式が変わることがあります。実行前に必ずバックアップを取ってください。">alpha</span></h1>
   <div class="path" id="cfgpath"></div>
 </header>
 <main>

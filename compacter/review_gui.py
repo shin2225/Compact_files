@@ -237,7 +237,7 @@ ul.log { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size
 </head>
 <body>
 <header>
-  <h1>Compacter 整理の確認</h1>
+  <h1>Compacter 整理の確認 <span class="alpha" title="alpha 版です。仕様や記録の形式が変わることがあります。実行前に必ずバックアップを取ってください。">alpha</span></h1>
   <div class="path" id="rootpath"></div>
 </header>
 <main class="single">
