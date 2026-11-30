@@ -78,6 +78,10 @@ def cmd_show(a) -> int:
 
 
 def cmd_review(a) -> int:
+    if a.gui:
+        from .review_gui import serve
+        serve(Path(a.plan), port=a.port, open_browser=not a.no_browser)
+        return 0
     plan = load_plan(Path(a.plan))
     risks = set(a.risk.split(",")) if a.risk else None
     try:
@@ -131,21 +135,9 @@ def cmd_purge(a) -> int:
         print("完全に削除できる対象はありません。")
         return 1
     root = Path(m["root"])
-
-    def rel(p):
-        try:
-            return str(Path(p).relative_to(root))
-        except ValueError:
-            return p
-
-    items = [{
-        "path": f"{rel(it['from'])}（現在は隔離中: {it['to']}）", "to": it["to"],
-        "size": it.get("size", 0), "reason": it.get("reason", ""), "risk": it.get("risk", "high"),
-        "keep": rel(it["keep"]["path"]) if it.get("keep") else None,
-        "action": it.get("action", "quarantine"), "obvious": it.get("obvious", False),
-    } for it in ok]
+    items = confirm.items_from_manifest(m, ok)
     selected = confirm.run(items, action="完全削除", reversible=False,
-                           phrase=lambda n: f"delete {root.name}/{n}")
+                           phrase=lambda n: confirm.purge_phrase(root, n))
     if not selected:
         return 1
     n = purge(Path(a.manifest), only={it["to"] for it in selected})
@@ -196,6 +188,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("plan")
     s.add_argument("--risk", help="確認するリスクを絞る（例: low,medium）")
     s.add_argument("--obvious", action="store_true", help="明らかに不要なものを先に一括で承認する")
+    s.add_argument("--gui", action="store_true", help="ブラウザの画面で確認する（隔離・元に戻す・完全削除もできる）")
+    s.add_argument("--port", type=int, default=0)
+    s.add_argument("--no-browser", action="store_true")
     s.set_defaults(func=cmd_review)
 
     s = sub.add_parser("apply", help="承認済みの提案を再検証し、隔離フォルダへ移動する（undo で戻せる）")

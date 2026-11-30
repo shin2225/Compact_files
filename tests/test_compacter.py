@@ -259,3 +259,30 @@ class ConfirmFlowTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WebConfirmationTest(unittest.TestCase):
+    ITEMS = [
+        {"k": "a", "risk": "low", "keep": None, "obvious": True},
+        {"k": "b", "risk": "medium", "keep": "x"},
+    ]
+
+    def ok_req(self, **kw):
+        req = {"selected": ["a", "b"], "backup": True, "list_checked": True,
+               "flagged_confirmed": ["b"], "count": "2", "phrase": "delete R/2"}
+        req.update(kw)
+        return req
+
+    def check(self, phrase=None, **kw):
+        return confirm.validate_web_confirmation(self.ITEMS, "k", self.ok_req(**kw), phrase)
+
+    def test_ok(self):
+        self.assertEqual(len(self.check(phrase="delete R/2")), 2)
+
+    def test_each_step_enforced(self):
+        for kw in ({"backup": False}, {"list_checked": False}, {"flagged_confirmed": []},
+                   {"count": "3"}, {"selected": ["a", "zzz"]}, {"selected": []}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                self.check(**kw)
+        with self.assertRaises(ValueError):
+            confirm.validate_web_confirmation(self.ITEMS, "k", self.ok_req(phrase="delete R/3"), "delete R/2")

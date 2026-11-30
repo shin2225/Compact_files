@@ -167,3 +167,56 @@ def items_from_plan(plan: dict) -> list[dict]:
                 "action": p.get("action", "quarantine"), "obvious": p.get("obvious", False),
             })
     return items
+
+
+def purge_phrase(root: str | Path, n: int) -> str:
+    """完全削除の確認文字列（GitHub のリポジトリ削除と同じ考え方）。CLI と GUI で共通。"""
+    return f"delete {Path(root).name}/{n}"
+
+
+def items_from_manifest(m: dict, ok: list[dict]) -> list[dict]:
+    """purge の候補（purge_candidates の ok）を、確認フロー用の形にする。"""
+    root = Path(m["root"])
+
+    def rel(p: str) -> str:
+        try:
+            return str(Path(p).relative_to(root))
+        except ValueError:
+            return p
+
+    return [{
+        "path": f"{rel(it['from'])}（現在は隔離中: {it['to']}）", "rel": rel(it["from"]), "to": it["to"],
+        "size": it.get("size", 0), "reason": it.get("reason", ""), "risk": it.get("risk", "high"),
+        "keep": rel(it["keep"]["path"]) if it.get("keep") else None,
+        "action": it.get("action", "quarantine"), "obvious": it.get("obvious", False),
+    } for it in ok]
+
+
+def validate_web_confirmation(items: list[dict], key: str, req: dict, phrase: str | None) -> list[dict]:
+    """GUI から送られた確認内容をサーバー側で検証する（画面の操作だけを信用しない）。
+
+    req: {"selected": [...], "backup": true, "list_checked": true,
+          "flagged_confirmed": [...], "count": "N", "phrase": "..."}
+    検証を通った items を返す。通らなければ ValueError。
+    """
+    by_key = {it[key]: it for it in items}
+    selected_keys = req.get("selected") or []
+    if not selected_keys:
+        raise ValueError("対象が選ばれていません")
+    unknown = [k for k in selected_keys if k not in by_key]
+    if unknown:
+        raise ValueError(f"承認されていない対象が含まれています: {unknown[0]}")
+    selected = [by_key[k] for k in dict.fromkeys(selected_keys)]
+    if req.get("backup") is not True:
+        raise ValueError("ステップ1: バックアップの確認が済んでいません")
+    if req.get("list_checked") is not True:
+        raise ValueError("ステップ2: 一覧の確認が済んでいません")
+    confirmed = set(req.get("flagged_confirmed") or [])
+    missing = [it[key] for it in selected if needs_individual(it) and it[key] not in confirmed]
+    if missing:
+        raise ValueError(f"ステップ3: 1件ずつの確認が済んでいないものがあります: {missing[0]}")
+    if str(req.get("count", "")).strip() != str(len(selected)):
+        raise ValueError("ステップ4: 件数が一致しません")
+    if phrase is not None and str(req.get("phrase", "")).strip() != phrase:
+        raise ValueError("ステップ5: 確認文字列が一致しません")
+    return selected

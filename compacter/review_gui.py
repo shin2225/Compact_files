@@ -1,0 +1,532 @@
+"""plan.json の確認・承認と、隔離 / 元に戻す / 完全削除をブラウザで行う画面（標準ライブラリのみ）。
+
+    python -m compacter review plan.json --gui
+
+- 提案ごとに「何が・なぜ消えるか / 代わりに何が残るか」を表示し、承認・却下する。
+- 隔離と完全削除は、ポップアップのウィザードで CLI と同じ多段の確認を通す。
+  確認の内容はサーバー側でも検証し（confirm.validate_web_confirmation）、画面の操作だけを信用しない。
+- 完全削除は、隔離済みのファイルに対してだけ行える（2段階方式）。
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+from . import confirm, webbase
+from .actions import apply_plan, load_manifest, purge, purge_candidates, undo
+from .plan import load_plan, save_plan
+from .review import INFO_LABEL, KIND_LABEL, RISK_LABEL
+from .webbase import TokenHandler
+
+QUARANTINE_DIR = ".compacter_quarantine"
+
+
+def _rel(p: str, root: Path) -> str:
+    try:
+        return str(Path(p).relative_to(root))
+    except ValueError:
+        return p
+
+
+def manifests(root: Path) -> list[dict]:
+    qroot = root / QUARANTINE_DIR
+    out = []
+    for mp in sorted(qroot.glob("*/manifest.json"), reverse=True):
+        try:
+            m = load_manifest(mp)
+        except (OSError, ValueError):
+            continue
+        ok, ng = purge_candidates(m)
+        purged = {x["to"] for x in m.get("purged", [])}
+        restorable = [x for x in m.get("moved", []) if x["to"] not in purged and Path(x["to"]).exists()]
+        out.append({
+            "manifest": str(mp), "name": mp.parent.name, "created_at": m.get("created_at"),
+            "moved": len(m.get("moved", [])), "purged": len(purged), "restorable": len(restorable),
+            "purge_items": confirm.items_from_manifest(m, ok),
+            "purge_refused": [{"path": _rel(x["from"], root), "why": x["why"]} for x in ng],
+        })
+    return out
+
+
+class ReviewHandler(TokenHandler):
+    plan_path: Path = Path("plan.json")
+
+    def _plan(self) -> dict:
+        return load_plan(self.plan_path)
+
+    def _manifest_path(self, plan: dict, given: str) -> Path:
+        """画面から渡された manifest が、このルートの隔離フォルダのものか確かめる。"""
+        allowed = {m["manifest"] for m in manifests(Path(plan["root"]))}
+        if given not in allowed:
+            raise ValueError("この走査ルートの隔離フォルダにある manifest ではありません")
+        return Path(given)
+
+    def do_GET(self):
+        if not self.ok_request():
+            return self.forbidden()
+        try:
+            if self.route == "/":
+                return self.html(PAGE)
+            if self.route == "/api/plan":
+                plan = self._plan()
+                items = confirm.items_from_plan(plan)
+                for it in items:
+                    it["flagged"] = confirm.needs_individual(it)
+                return self.json({
+                    "plan_path": str(self.plan_path), "root": plan["root"], "root_name": Path(plan["root"]).name,
+                    "stats": plan["stats"], "proposals": plan["proposals"], "info": plan.get("info", []),
+                    "large_files": plan.get("large_files", []), "approved_items": items,
+                    "labels": {"kind": KIND_LABEL, "risk": RISK_LABEL, "info": INFO_LABEL},
+                })
+            if self.route == "/api/manifests":
+                plan = self._plan()
+                ms = manifests(Path(plan["root"]))
+                for m in ms:
+                    for it in m["purge_items"]:
+                        it["flagged"] = confirm.needs_individual(it)
+                return self.json({"root_name": Path(plan["root"]).name, "manifests": ms})
+        except (ValueError, OSError) as e:
+            return self.json({"error": str(e)}, 400)
+        self.send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        if not self.ok_request():
+            return self.json({"error": "トークンが違います"}, 403)
+        try:
+            body = self.body()
+            plan = self._plan()
+            root = Path(plan["root"])
+
+            if self.route == "/api/approve":
+                ids = set(body.get("ids") or [])
+                for p in plan["proposals"]:
+                    if p["id"] in ids:
+                        p["approved"] = bool(body.get("approved"))
+                save_plan(plan, self.plan_path)
+                return self.json({"ok": True})
+
+            if self.route == "/api/apply/preview":
+                # 実行前の検証だけ（dry-run）。何も変更しない
+                only = set(body.get("selected") or [])
+                m = apply_plan(plan, dry_run=True, only=only, out=lambda _: None)
+                return self.json({"skipped": [{"path": _rel(s["path"], root), "abs_path": s["path"], "why": s["why"]}
+                                              for s in m["skipped"]]})
+
+            if self.route == "/api/apply":
+                items = confirm.items_from_plan(plan)
+                selected = confirm.validate_web_confirmation(items, "abs_path", body, phrase=None)
+                logs: list[str] = []
+                m = apply_plan(plan, only={it["abs_path"] for it in selected}, out=logs.append)
+                return self.json({"moved": len(m["moved"]), "skipped": m["skipped"],
+                                  "manifest": m.get("manifest_path"), "log": logs})
+
+            if self.route == "/api/undo":
+                mp = self._manifest_path(plan, body.get("manifest", ""))
+                if body.get("confirmed") is not True:
+                    raise ValueError("確認が済んでいません")
+                logs = []
+                n = undo(mp, out=logs.append)
+                return self.json({"restored": n, "log": logs})
+
+            if self.route == "/api/purge":
+                mp = self._manifest_path(plan, body.get("manifest", ""))
+                m = load_manifest(mp)
+                ok, _ = purge_candidates(m)
+                items = confirm.items_from_manifest(m, ok)
+                n_sel = len(set(body.get("selected") or []))
+                selected = confirm.validate_web_confirmation(
+                    items, "to", body, phrase=confirm.purge_phrase(m["root"], n_sel))
+                logs = []
+                n = purge(mp, only={it["to"] for it in selected}, out=logs.append)
+                return self.json({"purged": n, "log": logs})
+        except (ValueError, KeyError, OSError) as e:
+            return self.json({"error": str(e)}, 400)
+        self.json({"error": "not found"}, 404)
+
+
+def serve(plan_path: Path, port: int = 0, open_browser: bool = True) -> None:
+    plan_path = Path(plan_path).resolve()
+    load_plan(plan_path)  # 読めることを先に確かめる
+    handler = type("R", (ReviewHandler,), {"plan_path": plan_path})
+    webbase.serve(handler, port, open_browser, "確認画面", [f"plan: {plan_path}"])
+
+
+_PAGE = r"""<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compacter 整理の確認</title>
+<style>
+%%CSS%%
+/* review 画面用の追加トークン（意味の色: リスク低・中・高） */
+:root { --ok: #2f7a4b; --ok-soft: #e2f1e7; --mid: #9a6a00; --mid-soft: #f7edd2; --high: #b23b2a; --high-soft: #f8e1dc; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --ok: #7fd39d; --ok-soft: #1f3528; --mid: #e8c060; --mid-soft: #3a3120; --high: #f2917f; --high-soft: #44241f; } }
+:root[data-theme="dark"] { --ok: #7fd39d; --ok-soft: #1f3528; --mid: #e8c060; --mid-soft: #3a3120; --high: #f2917f; --high-soft: #44241f; }
+main.single { display: flex; flex-direction: column; gap: 16px; max-width: 1100px; margin: 0 auto; }
+.stats { display: flex; flex-wrap: wrap; gap: 8px 24px; font-size: 13px; color: var(--muted); }
+.stats b { color: var(--fg); font-size: 16px; font-variant-numeric: tabular-nums; }
+.tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: 8px 12px; }
+.tabs button[aria-selected="true"] { border-bottom-color: var(--accent); font-weight: 600; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.chip { border-radius: 999px; padding: 4px 12px; font-size: 13px; }
+.chip[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; align-items: start; }
+.card.approved { border-color: var(--accent); box-shadow: inset 4px 0 0 var(--accent); }
+.card .head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; font-size: 13px; }
+.card .head b { font-size: 14px; }
+.pill { border-radius: 999px; padding: 1px 8px; font-size: 12px; border: 1px solid var(--line); color: var(--muted); }
+.pill.low { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+.pill.medium { color: var(--mid); background: var(--mid-soft); border-color: transparent; }
+.pill.high { color: var(--high); background: var(--high-soft); border-color: transparent; }
+.pill.obvious { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+dl.what { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: 13px; }
+dl.what dt { color: var(--muted); }
+dl.what dd { margin: 0; overflow-wrap: anywhere; }
+dl.what .gone { color: var(--high); }
+dl.what .stay { color: var(--ok); }
+.mono { font-family: var(--font-mono); font-size: 12.5px; }
+.num { font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.tablewrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { padding: 8px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 600; }
+td.path { overflow-wrap: anywhere; min-width: 200px; }
+dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; }
+dialog .dhead { padding: 16px 20px 8px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+dialog .dbody { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; overflow: auto; max-height: calc(100vh - 260px); }
+dialog .dfoot { padding: 12px 20px 16px; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+.steps { display: flex; gap: 4px; flex-wrap: wrap; }
+.steps span { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.steps span.now { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.steps span.done { background: var(--accent-soft); color: var(--fg); border-color: transparent; }
+.danger-box { border: 1.5px solid var(--high); background: var(--high-soft); color: var(--fg); border-radius: 6px; padding: 10px 12px; }
+.danger-box b { color: var(--high); }
+.note-box { background: var(--accent-soft); border-radius: 6px; padding: 10px 12px; }
+.phrase { font: 600 16px/1.4 var(--font-mono); padding: 8px 12px; border: 1px dashed var(--high); border-radius: 6px;
+  user-select: none; -webkit-user-select: none; align-self: flex-start; }
+.decide { display: flex; gap: 8px; flex-wrap: wrap; }
+.decide button[aria-pressed="true"].yes { background: var(--high); color: #fff; border-color: var(--high); }
+.decide button[aria-pressed="true"].no { background: var(--accent-soft); border-color: var(--accent); }
+button.big-danger { background: var(--high); color: #fff; border-color: var(--high); font-weight: 600; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+.empty { padding: 20px; }
+ul.log { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Compacter 整理の確認</h1>
+  <div class="path" id="rootpath"></div>
+</header>
+<main class="single">
+  <div class="stats" id="stats"></div>
+  <div class="note-box">ここで「承認」しても、まだ何も変わりません。承認したものは「隔離する」でまとめて隔離フォルダへ移します（元に戻せます）。完全に削除できるのは、隔離済みのものだけです。</div>
+  <div class="tabs" role="tablist">
+    <button role="tab" data-tab="proposals" aria-selected="true" type="button">提案</button>
+    <button role="tab" data-tab="large" aria-selected="false" type="button">大きいファイル</button>
+    <button role="tab" data-tab="info" aria-selected="false" type="button">実行しない情報</button>
+    <button role="tab" data-tab="quarantine" aria-selected="false" type="button">隔離フォルダ</button>
+  </div>
+  <section id="tab-proposals">
+    <div class="toolbar" id="filters"></div>
+    <div id="cards" style="display:flex;flex-direction:column;gap:10px"></div>
+  </section>
+  <section id="tab-large" hidden></section>
+  <section id="tab-info" hidden></section>
+  <section id="tab-quarantine" hidden></section>
+</main>
+<div class="bar">
+  <span id="status" role="status">読み込み中…</span>
+  <button class="primary" id="applyBtn" type="button">承認したものを隔離する…</button>
+</div>
+
+<dialog id="dlg" aria-labelledby="dlgTitle">
+  <div class="dhead"><h2 id="dlgTitle"></h2><div class="steps" id="dlgSteps"></div></div>
+  <div class="dbody" id="dlgBody"></div>
+  <div class="dfoot" id="dlgFoot"></div>
+</dialog>
+
+<script>
+%%JS%%
+let PLAN = null, FILTER = "all", TAB = "proposals";
+const rel = p => p.startsWith(PLAN.root) ? p.slice(PLAN.root.length).replace(/^[\\/]/, "") : p;
+const riskPill = r => el("span", {class: "pill " + r}, "リスク " + (PLAN.labels.risk[r] || r));
+
+async function load() {
+  try {
+    PLAN = await api("/api/plan");
+    $("#rootpath").textContent = PLAN.root;
+    render();
+  } catch (e) { setStatus("読み込めませんでした: " + e.message, true); }
+}
+
+function render() {
+  const s = PLAN.stats, approved = PLAN.proposals.filter(p => p.approved);
+  const obv = PLAN.proposals.filter(p => p.obvious && !p.approved);
+  $("#stats").replaceChildren(
+    el("span", {}, "走査 ", el("b", {}, s.files_scanned.toLocaleString()), " ファイル（", human(s.total_size), "）"),
+    el("span", {}, "提案 ", el("b", {}, String(PLAN.proposals.length)), " 件"),
+    el("span", {}, "承認 ", el("b", {}, String(approved.length)), " 件 / ", el("b", {}, human(approved.reduce((a, p) => a + p.bytes_saved, 0)))),
+    s.bytes_saved_compress_est ? el("span", {}, "圧縮の見込み 約 ", el("b", {}, human(s.bytes_saved_compress_est)), "（実行は未実装）") : null);
+  setStatus(`承認 ${PLAN.approved_items.length} ファイル（${human(PLAN.approved_items.reduce((a, i) => a + i.size, 0))}）`);
+  $("#applyBtn").disabled = !PLAN.approved_items.length;
+
+  const kinds = [["all", "すべて"], ["duplicate", "重複"], ["junk", "不要ファイル"], ["obvious", "明らかに不要"], ["approved", "承認済み"]];
+  $("#filters").replaceChildren(
+    ...kinds.map(([k, label]) => el("button", {type: "button", class: "chip", "aria-pressed": String(FILTER === k),
+      onclick: () => { FILTER = k; render(); }}, label)),
+    el("span", {style: "flex:1"}),
+    obv.length ? el("button", {type: "button", class: "primary", onclick: () => bulkObvious(obv)},
+      `明らかに不要なもの ${obv.length} 件（${human(obv.reduce((a, p) => a + p.bytes_saved, 0))}）をまとめて承認…`) : null);
+
+  const list = PLAN.proposals.filter(p => FILTER === "all" || (FILTER === "obvious" ? p.obvious : FILTER === "approved" ? p.approved : p.kind === FILTER));
+  $("#cards").replaceChildren(...(list.length ? list.map(card) : [el("div", {class: "empty"}, "該当する提案はありません。")]));
+
+  $("#tab-large").replaceChildren(el("div", {class: "tablewrap"}, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {class: "num"}, "サイズ"), el("th", {}, "パス"), el("th", {}, "モード"), el("th", {}, "印"))),
+    el("tbody", {}, ...PLAN.large_files.map(f => el("tr", {},
+      el("td", {class: "num"}, human(f.size)), el("td", {class: "path mono"}, rel(f.path)), el("td", {}, f.mode),
+      el("td", {}, ...f.flags.map(x => el("span", {class: "pill", style: "margin-right:4px"}, x)))))))));
+
+  $("#tab-info").replaceChildren(...(PLAN.info.length ? PLAN.info.map(x => el("div", {class: "card"},
+    el("div", {}, el("div", {class: "head"}, el("b", {}, PLAN.labels.info[x.kind] || x.kind),
+        x.kind === "compress" ? el("span", {class: "pill"}, "約 " + human(x.bytes_saved_est) + " 減") : el("span", {class: "pill"}, human(x.size) + " × " + x.files.length)),
+      el("dl", {class: "what"},
+        el("dt", {}, x.kind === "compress" ? "フォルダ" : "ファイル"),
+        el("dd", {class: "mono"}, x.kind === "compress" ? rel(x.dir) : x.files.map(rel).join("\n")),
+        el("dt", {}, "理由"), el("dd", {}, x.reason),
+        x.method ? [el("dt", {}, "方式の目安"), el("dd", {}, x.method)] : null)))) : [el("div", {class: "empty"}, "情報はありません。")]));
+  for (const dd of document.querySelectorAll("#tab-info dd.mono")) dd.style.whiteSpace = "pre-wrap";
+}
+
+function card(p) {
+  const keepText = p.keep ? (p.action === "link" ? `同じ場所に ${rel(p.keep.path)} へのハードリンク（中身は同じ）` : rel(p.keep.path))
+    : (p.obvious ? "なし（明らかに不要なもの。多くは必要になれば再生成される）" : "なし（このファイルの内容は他に残りません）");
+  return el("div", {class: "card" + (p.approved ? " approved" : "")},
+    el("div", {},
+      el("div", {class: "head"}, el("b", {}, PLAN.labels.kind[p.kind] || p.kind), riskPill(p.risk),
+        el("span", {class: "pill"}, "モード " + p.mode), p.obvious ? el("span", {class: "pill obvious"}, "明らかに不要") : null,
+        el("span", {class: "num"}, "削減 " + human(p.bytes_saved))),
+      el("dl", {class: "what"},
+        el("dt", {}, "消えるもの"), el("dd", {class: "mono gone"}, p.remove.map(r => rel(r.path)).join("\n")),
+        el("dt", {}, "理由"), el("dd", {}, p.reason),
+        el("dt", {}, "代わりに残る"), el("dd", {class: "stay"}, keepText))),
+    el("button", {type: "button", class: p.approved ? "" : "primary", onclick: () => setApproved([p.id], !p.approved)},
+      p.approved ? "承認を取り消す" : "承認する"));
+}
+
+async function setApproved(ids, approved) {
+  try { await api("/api/approve", {ids, approved}); await load(); }
+  catch (e) { setStatus("保存できませんでした: " + e.message, true); }
+}
+
+// ---------- ダイアログ（ポップアップ） ----------
+const dlg = $("#dlg");
+function openDialog(title) { $("#dlgTitle").textContent = title; if (!dlg.open) dlg.showModal(); }
+function frame(steps, now, body, foot) {
+  $("#dlgSteps").replaceChildren(...steps.map((s, i) => el("span", {class: i < now ? "done" : i === now ? "now" : ""}, `${i + 1}. ${s}`)));
+  $("#dlgBody").replaceChildren(...body); $("#dlgFoot").replaceChildren(...foot);
+}
+const cancelBtn = () => el("button", {type: "button", class: "ghost", onclick: () => dlg.close()}, "中止する（何も変更しません）");
+
+function bulkObvious(items) {
+  openDialog("明らかに不要なものをまとめて承認");
+  const groups = {};
+  for (const p of items) (groups[p.rule] ??= []).push(p);
+  frame(["内容の確認"], 0, [
+    el("p", {class: "hint"}, "リスクが低く、最近使われていない不要ファイルです。承認しても、まだ何も変わりません。"),
+    ...Object.entries(groups).sort((a, b) => b[1].length - a[1].length).map(([rule, ps]) => el("div", {class: "card", style: "grid-template-columns:minmax(0,1fr)"},
+      el("div", {class: "head"}, el("b", {}, rule), el("span", {class: "pill"}, `${ps.length} 件 / ${human(ps.reduce((a, p) => a + p.bytes_saved, 0))}`)),
+      el("dl", {class: "what"}, el("dt", {}, "理由"), el("dd", {}, ps[0].reason),
+        el("dt", {}, "消えるもの"), el("dd", {class: "mono gone", style: "white-space:pre-wrap"}, ps.map(p => rel(p.remove[0].path)).join("\n")))))],
+    [cancelBtn(), el("button", {type: "button", class: "primary", onclick: async () => { await setApproved(items.map(p => p.id), true); dlg.close(); }},
+      `${items.length} 件を承認する`)]);
+}
+
+// 隔離・完全削除のウィザード。手順は CLI（confirm.py）と同じで、サーバー側でも検証する
+function wizard({title, items, keyName, reversible, phraseFor, preview, submit, actionLabel}) {
+  const steps = ["バックアップ", "一覧の確認", "1件ずつ確認", "件数の入力"].concat(phraseFor ? ["確認文字列"] : []);
+  const st = {backup: false, list_checked: false, decisions: {}, excluded: new Set(), skipped: []};
+  openDialog(title);
+
+  const selected = () => items.filter(it => !st.excluded.has(it[keyName]));
+
+  function itemRows(list) {
+    return el("div", {class: "tablewrap"}, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "消えるもの"), el("th", {}, "理由"), el("th", {}, "リスク"), el("th", {}, "代わりに残る"))),
+      el("tbody", {}, ...list.map(it => el("tr", {},
+        el("td", {class: "path mono"}, it.rel || it.path, el("div", {class: "hint"}, human(it.size))),
+        el("td", {}, it.reason), el("td", {}, riskPill(it.risk)),
+        el("td", {}, it.keep ? (it.action === "link" ? `${it.keep} へのハードリンク` : it.keep) : (it.obvious ? "なし（明らかに不要）" : "なし（他に残りません）")))))));
+  }
+
+  function step1() {
+    frame(steps, 0, [
+      reversible
+        ? el("div", {class: "note-box"}, "この操作は隔離フォルダへの移動です。元に戻せますが、念のため大切なデータのバックアップを取っておくことをおすすめします。")
+        : el("div", {class: "danger-box"}, el("b", {}, "この操作はファイルを完全に削除します。元に戻せません。"), el("br"), "ゴミ箱にも入りません。必ずバックアップを取ってから進めてください。"),
+      el("p", {}, "対象フォルダのバックアップは取ってありますか？"),
+      el("div", {id: "backupAdvice"})],
+      [cancelBtn(),
+       el("button", {type: "button", onclick: () => $("#backupAdvice").replaceChildren(el("div", {class: "note-box"},
+         el("b", {}, "先にバックアップを取りましょう。"), el("ul", {},
+           el("li", {}, "外付けドライブやクラウドストレージへ対象フォルダをコピーする"),
+           el("li", {}, "Windows: 「ファイル履歴」やシステムの復元ポイント"),
+           el("li", {}, "Linux: rsync -a <対象> <バックアップ先>/ 、btrfs / ZFS のスナップショット"),
+           el("li", {}, "macOS: Time Machine")), "取り終えたら、もう一度この画面を開いてください。"))}, "まだ取っていない"),
+       el("button", {type: "button", class: "primary", onclick: () => { st.backup = true; step2(); }}, "バックアップを取ってある")]);
+  }
+
+  async function step2() {
+    frame(steps, 1, [el("p", {class: "hint"}, "実行前の検証をしています…")], [cancelBtn()]);
+    if (preview) {
+      try { st.skipped = (await preview(items.map(it => it[keyName]))).skipped || []; } catch (e) { st.skipped = []; }
+      for (const s of st.skipped) st.excluded.add(s.abs_path);
+    }
+    const list = selected();
+    const total = list.reduce((a, it) => a + it.size, 0);
+    const chk = el("input", {type: "checkbox", id: "listChecked"});
+    const next = el("button", {type: "button", class: "primary", disabled: true, onclick: () => { st.list_checked = true; step3(); }}, "次へ");
+    chk.addEventListener("change", () => next.disabled = !chk.checked || !list.length);
+    frame(steps, 1, [
+      el("p", {}, `${actionLabel}の対象 `, el("b", {}, `${list.length} 件（${human(total)}）`), "。消えるもの・理由・代わりに残るものを確認してください。"),
+      st.skipped.length ? el("div", {class: "danger-box"}, el("b", {}, `${st.skipped.length} 件は実行前の検証で外しました`),
+        el("ul", {}, ...st.skipped.map(s => el("li", {}, `${s.path}: ${s.why}`)))) : null,
+      list.length ? itemRows(list) : el("div", {class: "empty"}, "実行できる対象がありません。"),
+      el("label", {for: "listChecked", style: "display:flex;gap:8px;align-items:center"}, chk, "上の一覧をすべて確認しました")],
+      [cancelBtn(), next]);
+  }
+
+  function step3() {
+    const fl = selected().filter(it => it.flagged);
+    if (!fl.length) return step4(true);
+    const next = el("button", {type: "button", class: "primary", disabled: true, onclick: () => step4(false)}, "次へ");
+    const refresh = () => { next.disabled = !fl.every(it => st.decisions[it[keyName]]); };
+    frame(steps, 2, [
+      el("p", {}, "注意が必要なもの（リスクが中以上、または代わりに残るものがないもの）です。1件ずつ決めてください。"),
+      ...fl.map(it => {
+        const k = it[keyName];
+        const yes = el("button", {type: "button", class: "yes", "aria-pressed": String(st.decisions[k] === "yes")}, `${actionLabel}する`);
+        const no = el("button", {type: "button", class: "no", "aria-pressed": String(st.decisions[k] === "no")}, "対象から外す");
+        const set = v => { st.decisions[k] = v; yes.setAttribute("aria-pressed", String(v === "yes")); no.setAttribute("aria-pressed", String(v === "no")); refresh(); };
+        yes.onclick = () => set("yes"); no.onclick = () => set("no");
+        return el("div", {class: "card", style: "grid-template-columns:minmax(0,1fr)"},
+          el("dl", {class: "what"},
+            el("dt", {}, "消えるもの"), el("dd", {class: "mono gone"}, `${it.rel || it.path}（${human(it.size)}）`),
+            el("dt", {}, "理由"), el("dd", {}, it.reason),
+            el("dt", {}, "リスク"), el("dd", {}, riskPill(it.risk)),
+            el("dt", {}, "代わりに残る"), el("dd", {class: "stay"}, it.keep || "なし（このファイルの内容は他に残りません）")),
+          el("div", {class: "decide"}, yes, no));
+      })],
+      [cancelBtn(), next]);
+    refresh();
+  }
+
+  function step4(noFlagged) {
+    for (const [k, v] of Object.entries(st.decisions)) if (v === "no") st.excluded.add(k);
+    const list = selected();
+    if (!list.length) { frame(steps, 3, [el("div", {class: "empty"}, "対象がすべて外されたため、何もしません。")], [el("button", {type: "button", onclick: () => dlg.close()}, "閉じる")]); return; }
+    const input = el("input", {type: "text", inputmode: "numeric", id: "countInput", autocomplete: "off", style: "max-width:10em"});
+    const last = !phraseFor;
+    const next = el("button", {type: "button", class: last ? "big-danger" : "primary", disabled: true,
+      onclick: () => last ? run(input.value) : step5(input.value)}, last ? `${list.length} 件を${actionLabel}する` : "次へ");
+    input.addEventListener("input", () => next.disabled = input.value.trim() !== String(list.length));
+    frame(steps, 3, [
+      noFlagged ? el("p", {class: "hint"}, "注意が必要なものはありませんでした。") : null,
+      el("p", {}, `最終確認: `, el("b", {}, `${list.length} 件 / ${human(list.reduce((a, it) => a + it.size, 0))}`), ` を${actionLabel}します。`),
+      el("label", {class: "field", for: "countInput"}, `${actionLabel}する件数を数字で入力してください（${list.length}）`, input)],
+      [cancelBtn(), next]);
+    input.focus();
+  }
+
+  function step5(count) {
+    const list = selected(), phrase = phraseFor(list.length);
+    const input = el("input", {type: "text", id: "phraseInput", autocomplete: "off", spellcheck: "false", class: "mono"});
+    const go = el("button", {type: "button", class: "big-danger", disabled: true, onclick: () => run(count, input.value)}, `${list.length} 件を完全に削除する`);
+    input.addEventListener("input", () => go.disabled = input.value.trim() !== phrase);
+    input.addEventListener("paste", e => { e.preventDefault(); setStatus("確認文字列は貼り付けではなく、手で入力してください", true); });
+    frame(steps, 4, [
+      el("div", {class: "danger-box"}, el("b", {}, `${list.length} 件のファイルを完全に削除します。この後は取り消せません。`)),
+      el("p", {}, "続けるには、次の文字列を正確に入力してください。"),
+      el("div", {class: "phrase"}, phrase),
+      el("label", {class: "field", for: "phraseInput"}, "確認文字列", input)],
+      [cancelBtn(), go]);
+    input.focus();
+  }
+
+  async function run(count, phrase) {
+    const list = selected();
+    const req = {selected: list.map(it => it[keyName]), backup: st.backup, list_checked: st.list_checked,
+      flagged_confirmed: list.filter(it => it.flagged).map(it => it[keyName]), count, phrase};
+    frame(steps, steps.length, [el("p", {}, "実行しています…")], []);
+    try {
+      const r = await submit(req);
+      frame(steps, steps.length, [el("div", {class: "note-box"}, el("b", {}, r.summary)),
+        r.extra || null, r.log && r.log.length ? el("ul", {class: "log"}, ...r.log.map(x => el("li", {}, x))) : null],
+        [el("button", {type: "button", class: "primary", onclick: () => { dlg.close(); load(); loadQuarantine(); }}, "閉じる")]);
+    } catch (e) {
+      frame(steps, steps.length, [el("div", {class: "danger-box"}, el("b", {}, "実行しませんでした: "), e.message)],
+        [el("button", {type: "button", onclick: () => dlg.close()}, "閉じる")]);
+    }
+  }
+  step1();
+}
+
+$("#applyBtn").onclick = () => wizard({
+  title: "承認したものを隔離する", items: PLAN.approved_items.map(it => ({...it, rel: rel(it.abs_path)})), keyName: "abs_path",
+  reversible: true, actionLabel: "隔離", phraseFor: null,
+  preview: sel => api("/api/apply/preview", {selected: sel}),
+  submit: async req => { const r = await api("/api/apply", req);
+    return {summary: `${r.moved} 件を隔離しました（スキップ ${r.skipped.length} 件）。まだ消えてはいません。「隔離フォルダ」タブから元に戻すか、完全に削除できます。`, log: r.log}; },
+});
+
+// ---------- 隔離フォルダ ----------
+let QM = null;
+async function loadQuarantine() {
+  try { QM = await api("/api/manifests"); } catch (e) { return setStatus(e.message, true); }
+  const box = $("#tab-quarantine");
+  if (!QM.manifests.length) return box.replaceChildren(el("div", {class: "empty"}, "隔離したものはまだありません。"));
+  box.replaceChildren(...QM.manifests.map(m => el("div", {class: "card"},
+    el("div", {},
+      el("div", {class: "head"}, el("b", {}, m.name), el("span", {class: "pill"}, `隔離 ${m.moved} 件`),
+        el("span", {class: "pill"}, `元に戻せる ${m.restorable} 件`), m.purged ? el("span", {class: "pill high"}, `完全削除済み ${m.purged} 件`) : null),
+      el("dl", {class: "what"}, el("dt", {}, "manifest"), el("dd", {class: "mono"}, m.manifest),
+        m.purge_refused.length ? [el("dt", {}, "削除しないもの"), el("dd", {}, ...m.purge_refused.map(x => el("div", {}, `${x.path}: ${x.why}`)))] : null)),
+    el("div", {style: "display:flex;flex-direction:column;gap:8px"},
+      el("button", {type: "button", disabled: !m.restorable, onclick: () => undoDialog(m)}, "元に戻す…"),
+      el("button", {type: "button", class: "danger", disabled: !m.purge_items.length, onclick: () => purgeWizard(m)}, "完全に削除…")))));
+}
+
+function undoDialog(m) {
+  openDialog("隔離したものを元に戻す");
+  frame(["確認"], 0, [el("p", {}, `${m.restorable} 件を元の場所に戻します。元の場所に同じ名前のファイルがあるものは戻しません。`)],
+    [cancelBtn(), el("button", {type: "button", class: "primary", onclick: async () => {
+      try { const r = await api("/api/undo", {manifest: m.manifest, confirmed: true});
+        frame(["確認"], 1, [el("div", {class: "note-box"}, `${r.restored} 件を元に戻しました。`), el("ul", {class: "log"}, ...r.log.map(x => el("li", {}, x)))],
+          [el("button", {type: "button", class: "primary", onclick: () => { dlg.close(); loadQuarantine(); }}, "閉じる")]);
+      } catch (e) { setStatus(e.message, true); }
+    }}, "元に戻す")]);
+}
+
+function purgeWizard(m) {
+  wizard({title: "隔離したものを完全に削除する", items: m.purge_items, keyName: "to", reversible: false, actionLabel: "完全削除",
+    phraseFor: n => `delete ${QM.root_name}/${n}`, preview: null,
+    submit: async req => { const r = await api("/api/purge", {...req, manifest: m.manifest});
+      return {summary: `${r.purged} 件を完全に削除しました。`, log: r.log}; }});
+}
+
+for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => {
+  TAB = b.dataset.tab;
+  for (const x of document.querySelectorAll(".tabs button")) x.setAttribute("aria-selected", String(x === b));
+  for (const t of ["proposals", "large", "info", "quarantine"]) $("#tab-" + t).hidden = t !== TAB;
+  if (TAB === "quarantine") loadQuarantine();
+};
+load();
+</script>
+</body>
+</html>
+"""
+PAGE = _PAGE.replace("%%CSS%%", webbase.BASE_CSS).replace("%%JS%%", webbase.BASE_JS)
