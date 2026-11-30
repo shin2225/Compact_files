@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """破壊的な操作の前の、多段の確認フロー。
 
 基本はすべて「提案」で、この確認を通ったものだけが実行される。

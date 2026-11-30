@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """③④ ハッシュ計算（部分ハッシュと全体ハッシュ）。"""
 from __future__ import annotations
 

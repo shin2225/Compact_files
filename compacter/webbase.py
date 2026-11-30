@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """ローカルの Web 画面（設定 GUI と review GUI）で共通に使う部品。標準ライブラリのみ。
 
 - 127.0.0.1 だけで待ち受け、起動ごとのランダムなトークンがないと応答しない。

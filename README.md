@@ -71,3 +71,19 @@ python -m compacter purge <フォルダ>/.compacter_quarantine/<日時>/manifest
 ```bash
 python -m unittest discover -s tests -t .
 ```
+
+## インストール（任意）
+
+```bash
+pip install .
+```
+
+インストールすると、`python -m compacter` の代わりに `compacter` コマンドで実行できます。外部のライブラリには依存していません（標準ライブラリのみ）。
+
+## 免責
+
+このツールはファイルを移動・削除する機能を含みます。整理を実行する前に、必ずバックアップを取ってください。ライセンスのとおり、本ソフトウェアは無保証で提供されます。
+
+## ライセンス
+
+[MIT License](LICENSE) © 2026 shin2225

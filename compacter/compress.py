@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """圧縮の効果の見積もり。先頭の一部を試しに圧縮して、圧縮率を推定する（読み取りのみ）。"""
 from __future__ import annotations
 

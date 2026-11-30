@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """compacter.toml を編集するローカルの Web 画面（標準ライブラリのみ）。
 
     python -m compacter gui [--config compacter.toml] [--port 0] [--no-browser]

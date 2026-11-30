@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 compacter-plan.json
 .compacter_quarantine/
+build/
+*.egg-info/
+dist/

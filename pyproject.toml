@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "compacter"
+version = "0.2.0"
+description = "重複・不要ファイルを検出して整理を提案し、確認したうえで安全に整理するツール"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "shin2225" }]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Environment :: Console",
+  "Topic :: System :: Filesystems",
+]
+
+[project.scripts]
+compacter = "compacter.cli:main"
+
+[tool.setuptools]
+packages = ["compacter"]

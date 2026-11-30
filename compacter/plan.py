@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """scan の結果から提案（plan）を作り、JSON で保存・読み込みする。ファイルは変更しない。
 
 plan の中身:

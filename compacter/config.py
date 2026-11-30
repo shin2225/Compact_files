@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """compacter.toml の読み書きと、パスごとのモードの決定。
 
 例:

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """重複をまとめてよいかの判断材料（バックアップらしい、プロジェクト内、同期フォルダ…）。"""
 from __future__ import annotations
 

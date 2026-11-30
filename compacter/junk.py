@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """不要ファイルのルール。ルールの追加は RULES に行う。"""
 from __future__ import annotations
 

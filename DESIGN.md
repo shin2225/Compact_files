@@ -221,5 +221,5 @@ flowchart LR
 - reflink と hardlink による重複排除（ファイルを消さずに容量だけを減らす）
 - 内容に応じた可変長チャンク（FastCDC）による部分一致の検出
 - 類似ファイルの検出（テキストは MinHash / SimHash、画像は pHash）
-- 圧縮の実行（Windows: `compact.exe`、Linux: btrfs の zstd）。今は見積もりだけ
+- 圧縮の実行（Windows: `compact.exe`、Linux: btrfs の zstd）。今は見積もりだけ。作業指示書: [docs/HANDOFF-compress.md](docs/HANDOFF-compress.md)（Codex のレビュー待ち）
 - archive レベル2・3

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """コマンドライン: scan → review → apply（→ undo）。"""
 from __future__ import annotations
 

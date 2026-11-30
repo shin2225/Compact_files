@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """apply / undo / purge。
 
 - apply : 承認された提案を再検証し、隔離フォルダへ「移動」する（undo で戻せる）。

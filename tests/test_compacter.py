@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """一時ディレクトリに作ったダミーファイルだけを使うテスト。"""
 import os
 import tempfile

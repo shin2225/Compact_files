@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """plan.json の確認・承認と、隔離 / 元に戻す / 完全削除をブラウザで行う画面（標準ライブラリのみ）。
 
     python -m compacter review plan.json --gui

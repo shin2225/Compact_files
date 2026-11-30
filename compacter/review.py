@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """review: 提案ごとに「何が・なぜ消えるか」と「何が残るか」を表示し、個別に承認する（TUI）。
 
 承認結果は plan に approved として書き戻すだけで、ファイルは変更しない。

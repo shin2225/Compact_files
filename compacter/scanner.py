@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """① 走査: ファイルのメタデータを集める（読み取りのみ）。"""
 from __future__ import annotations
 

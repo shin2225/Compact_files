@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """フォルダの使われ方からモードを推定する（提案するだけで、自動では切り替えない）。"""
 from __future__ import annotations
 

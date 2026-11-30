@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 shin2225
 """②〜④ 多段フィルタで重複グループを作り、残すファイルを選ぶ。"""
 from __future__ import annotations
 
