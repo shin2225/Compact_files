@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import confirm, webbase
+from . import compressor, confirm, webbase
 from .actions import (PlanError, apply_plan, load_manifest, manifest_digest, plan_digest, purge,
                       purge_candidates, undo)
 from .plan import load_plan, save_plan
@@ -50,8 +50,30 @@ def manifests(root: Path) -> list[dict]:
     return out
 
 
+def compress_logs(root: Path) -> list[dict]:
+    out = []
+    for lp in compressor.logs(root):
+        try:
+            log = compressor.load_log(lp)
+        except (OSError, ValueError):
+            continue
+        out.append({"log": str(lp), "name": lp.parent.name, "created_at": log.get("created_at"),
+                    "status": log.get("status"), "summary": compressor.summary(log),
+                    "files": [{"path": _rel(r["path"], root), "status": r["status"], "why": r.get("why", "")}
+                              for r in log["files"]]})
+    return out
+
+
 class ReviewHandler(TokenHandler):
     plan_path: Path = Path("plan.json")
+    backend = None  # テストで差し替えられるように。None なら環境に合わせて選ぶ
+    prepared: dict = {}  # 圧縮の事前検証の結果（ダイジェスト → 対象）。承認はこれに結び付ける
+
+    def _backend(self, root: Path):
+        if self.backend is not None:
+            return self.backend
+        from .fscompress import get_backend
+        return get_backend(root)
 
     def _plan(self) -> dict:
         return load_plan(self.plan_path)
@@ -77,7 +99,13 @@ class ReviewHandler(TokenHandler):
                     items, plan_error = [], str(e)
                 for it in items:
                     it["flagged"] = confirm.needs_individual(it)
+                try:
+                    citems = compressor.compress_items(plan) if not plan_error else []
+                except PlanError:
+                    citems = []
                 return self.json({
+                    "compress_items": citems, "compress_backend": plan["stats"].get("compress_backend"),
+                    "compress_notes": confirm.COMPRESS_NOTES,
                     "plan_path": str(self.plan_path), "root": plan["root"], "root_name": Path(plan["root"]).name,
                     "stats": plan["stats"], "proposals": plan["proposals"], "info": plan.get("info", []),
                     "large_files": plan.get("large_files", []), "approved_items": items,
@@ -91,6 +119,10 @@ class ReviewHandler(TokenHandler):
                     for it in m["purge_items"]:
                         it["flagged"] = confirm.needs_individual(it)
                 return self.json({"root_name": Path(plan["root"]).name, "manifests": ms})
+            if self.route == "/api/compress/logs":
+                plan = self._plan()
+                root = Path(plan["root"])
+                return self.json({"logs": compress_logs(root)})
         except (ValueError, OSError) as e:
             return self.json({"error": str(e)}, 400)
         self.send(404, b"not found", "text/plain")
@@ -135,6 +167,47 @@ class ReviewHandler(TokenHandler):
                             for x in m["moved"] if x["status"] != "done"]
                 return self.json({"moved": len(done), "skipped": m["skipped"], "problems": problems,
                                   "status": m["status"], "manifest": m.get("manifest_path"), "log": logs})
+
+            if self.route == "/api/compress/preview":
+                # 事前検証（全体ハッシュ・実体 ID・状態）。何も変更しない
+                prep = compressor.prepare(plan, self._backend(root), only=set(body.get("selected") or []),
+                                          expected_digest=body.get("plan_digest"))
+                type(self).prepared[prep["digest"]] = (prep["plan_digest"], prep["targets"])
+                for t in prep["targets"]:
+                    t["flagged"] = confirm.compress_flagged(t)
+                return self.json({"targets": prep["targets"], "skipped": prep["skipped"], "digest": prep["digest"]})
+
+            if self.route == "/api/compress":
+                entry = type(self).prepared.get(body.get("digest") or "")
+                if entry is None:
+                    raise PlanError("事前検証の結果が見つかりません。もう一度最初から確認してください")
+                pdig, targets = entry
+                if body.get("plan_digest") != pdig or pdig != plan_digest(plan):
+                    raise PlanError("確認を始めてから plan が変わっています。もう一度最初から確認してください")
+                selected = confirm.validate_compress_confirmation(targets, body)
+                keys = {t["key"] for t in selected}
+                subset = [t for t in targets if t["key"] in keys]
+                logs: list[str] = []
+                log = compressor.run(plan, self._backend(root), subset, compressor.targets_digest(subset),
+                                     expected_plan_digest=pdig, out=logs.append)
+                type(self).prepared.pop(body["digest"], None)
+                sm = compressor.summary(log)
+                sm["not_started"] = len(subset) - len(log["files"])
+                return self.json({"summary": sm, "status": log["status"], "log_path": log.get("log_path"),
+                                  "problems": [{"path": _rel(r["path"], root), "status": r["status"],
+                                                "why": r.get("why", "")} for r in log["files"] if r["status"] != "done"],
+                                  "log": logs})
+
+            if self.route == "/api/uncompress":
+                allowed = {x["log"] for x in compress_logs(root)}
+                lp = body.get("log", "")
+                if lp not in allowed:
+                    raise ValueError("この走査ルートの圧縮の記録ではありません")
+                if body.get("confirmed") is not True:
+                    raise ValueError("確認が済んでいません")
+                logs = []
+                n = compressor.uncompress(Path(lp), self._backend(root), out=logs.append)
+                return self.json({"restored": n, "log": logs})
 
             if self.route == "/api/undo":
                 mp = self._manifest_path(plan, body.get("manifest", ""))
@@ -242,12 +315,14 @@ ul.log { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size
 </header>
 <main class="single">
   <div class="stats" id="stats"></div>
-  <div class="note-box">ここで「承認」しても、まだ何も変わりません。承認したものは「隔離する」でまとめて隔離フォルダへ移します（元に戻せます）。完全に削除できるのは、隔離済みのものだけです。</div>
+  <div class="note-box">ここで「承認」しても、まだ何も変わりません。承認したものは「隔離する」でまとめて隔離フォルダへ移します（元に戻せます）。完全に削除できるのは、隔離済みのものだけです。圧縮は隔離とは別の操作で、「圧縮を実行する」から行います（ファイルは消えも移りもしません）。</div>
+  <div class="hint" id="backendNote"></div>
   <div class="tabs" role="tablist">
     <button role="tab" data-tab="proposals" aria-selected="true" type="button">提案</button>
     <button role="tab" data-tab="large" aria-selected="false" type="button">大きいファイル</button>
     <button role="tab" data-tab="info" aria-selected="false" type="button">実行しない情報</button>
     <button role="tab" data-tab="quarantine" aria-selected="false" type="button">隔離フォルダ</button>
+    <button role="tab" data-tab="clogs" aria-selected="false" type="button">圧縮の記録</button>
   </div>
   <section id="tab-proposals">
     <div class="toolbar" id="filters"></div>
@@ -256,9 +331,11 @@ ul.log { margin: 0; padding-left: 18px; font-family: var(--font-mono); font-size
   <section id="tab-large" hidden></section>
   <section id="tab-info" hidden></section>
   <section id="tab-quarantine" hidden></section>
+  <section id="tab-clogs" hidden></section>
 </main>
 <div class="bar">
   <span id="status" role="status">読み込み中…</span>
+  <button id="compressBtn" type="button">承認した圧縮を実行する…</button>
   <button class="primary" id="applyBtn" type="button">承認したものを隔離する…</button>
 </div>
 
@@ -288,13 +365,18 @@ function render() {
   $("#stats").replaceChildren(
     el("span", {}, "走査 ", el("b", {}, s.files_scanned.toLocaleString()), " ファイル（", human(s.total_size), "）"),
     el("span", {}, "提案 ", el("b", {}, String(PLAN.proposals.length)), " 件"),
-    el("span", {}, "承認 ", el("b", {}, String(approved.length)), " 件 / ", el("b", {}, human(approved.reduce((a, p) => a + p.bytes_saved, 0)))),
-    s.bytes_saved_compress_est ? el("span", {}, "圧縮の見込み 約 ", el("b", {}, human(s.bytes_saved_compress_est)), "（実行は未実装）") : null);
+    el("span", {}, "承認 ", el("b", {}, String(approved.length)), " 件 / ", el("b", {}, human(approved.filter(p => p.kind !== "compress").reduce((a, p) => a + p.bytes_saved, 0))),
+      approved.some(p => p.kind === "compress") ? `（ほかに圧縮で約 ${human(approved.filter(p => p.kind === "compress").reduce((a, p) => a + p.bytes_saved, 0))} 減の見込み）` : ""),
+    s.bytes_saved_compress_est ? el("span", {}, "圧縮の見込み 約 ", el("b", {}, human(s.bytes_saved_compress_est)), "（推定）") : null);
+  const cb = PLAN.compress_backend;
+  $("#backendNote").textContent = !cb ? "" : cb.available ? `圧縮の方式: ${cb.label}` : `この環境では圧縮を実行しません: ${cb.reason}`;
+  $("#compressBtn").disabled = !PLAN.compress_items.length || !!PLAN.plan_error;
+  $("#compressBtn").textContent = PLAN.compress_items.length ? `承認した圧縮 ${PLAN.compress_items.length} ファイルを実行する…` : "承認した圧縮を実行する…";
   if (PLAN.plan_error) setStatus("plan に問題があるため、隔離は実行できません: " + PLAN.plan_error, true);
   else setStatus(`承認 ${PLAN.approved_items.length} ファイル（${human(PLAN.approved_items.reduce((a, i) => a + i.size, 0))}）`);
   $("#applyBtn").disabled = !PLAN.approved_items.length || !!PLAN.plan_error;
 
-  const kinds = [["all", "すべて"], ["duplicate", "重複"], ["junk", "不要ファイル"], ["obvious", "明らかに不要"], ["approved", "承認済み"]];
+  const kinds = [["all", "すべて"], ["duplicate", "重複"], ["junk", "不要ファイル"], ["compress", "圧縮"], ["obvious", "明らかに不要"], ["approved", "承認済み"]];
   $("#filters").replaceChildren(
     ...kinds.map(([k, label]) => el("button", {type: "button", class: "chip", "aria-pressed": String(FILTER === k),
       onclick: () => { FILTER = k; render(); }}, label)),
@@ -311,7 +393,10 @@ function render() {
       el("td", {class: "num"}, human(f.size)), el("td", {class: "path mono"}, rel(f.path)), el("td", {}, f.mode),
       el("td", {}, ...f.flags.map(x => el("span", {class: "pill", style: "margin-right:4px"}, x)))))))));
 
-  $("#tab-info").replaceChildren(...(PLAN.info.length ? PLAN.info.map(x => el("div", {class: "card"},
+  $("#tab-info").replaceChildren(...(PLAN.info.length ? PLAN.info.map(x => x.kind === "compress-skip" ? el("div", {class: "card"},
+    el("div", {}, el("div", {class: "head"}, el("b", {}, PLAN.labels.info[x.kind] || x.kind), el("span", {class: "pill"}, `${x.count} ファイル`), el("span", {class: "pill"}, "モード " + x.mode)),
+      el("dl", {class: "what"}, el("dt", {}, "理由"), el("dd", {}, x.reason),
+        el("dt", {}, "例"), el("dd", {class: "mono"}, x.examples.map(rel).join("\n") + (x.count > x.examples.length ? `\n…ほか ${x.count - x.examples.length} ファイル` : ""))))) : el("div", {class: "card"},
     el("div", {}, el("div", {class: "head"}, el("b", {}, PLAN.labels.info[x.kind] || x.kind),
         x.kind === "compress" ? el("span", {class: "pill"}, "約 " + human(x.bytes_saved_est) + " 減") : el("span", {class: "pill"}, human(x.size) + " × " + x.files.length)),
       el("dl", {class: "what"},
@@ -322,7 +407,25 @@ function render() {
   for (const dd of document.querySelectorAll("#tab-info dd.mono")) dd.style.whiteSpace = "pre-wrap";
 }
 
+function compressCard(p) {
+  return el("div", {class: "card" + (p.approved ? " approved" : "")},
+    el("div", {},
+      el("div", {class: "head"}, el("b", {}, "圧縮"), riskPill(p.risk), el("span", {class: "pill"}, "モード " + p.mode),
+        el("span", {class: "pill"}, p.method_label || p.method), el("span", {class: "pill"}, "見積もり段階"),
+        el("span", {class: "num"}, "削減の見込み 約 " + human(p.bytes_saved))),
+      el("dl", {class: "what"},
+        el("dt", {}, "フォルダ"), el("dd", {class: "mono"}, `${rel(p.dir) || "."}（${p.files.length} ファイル）`),
+        el("dt", {}, "圧縮するもの"), el("dd", {class: "mono", style: "white-space:pre-wrap"},
+          p.files.slice(0, 8).map(f => `${rel(f.path)}（${human(f.size)}、約 ${Math.round(100 * (1 - f.est_ratio))}% 減）`).join("\n")
+          + (p.files.length > 8 ? `\n…ほか ${p.files.length - 8} ファイル` : "")),
+        el("dt", {}, "理由"), el("dd", {}, p.reason),
+        el("dt", {}, "変わらないもの"), el("dd", {class: "stay"}, "中身・名前・場所（ディスク上のサイズだけが変わります。展開して元に戻せます）"))),
+    el("button", {type: "button", class: p.approved ? "" : "primary", onclick: () => setApproved([p.id], !p.approved)},
+      p.approved ? "承認を取り消す" : "承認する"));
+}
+
 function card(p) {
+  if (p.kind === "compress") return compressCard(p);
   const keepText = p.keep ? (p.action === "link" ? `同じ場所に ${rel(p.keep.path)} へのハードリンク（中身は同じ）` : rel(p.keep.path))
     : (p.obvious ? "なし（明らかに不要なもの。多くは必要になれば再生成される）" : "なし（このファイルの内容は他に残りません）");
   return el("div", {class: "card" + (p.approved ? " approved" : "")},
@@ -541,11 +644,139 @@ function purgeWizard(m) {
       return {summary: `${r.purged} 件を完全に削除しました。`, log: r.log}; }});
 }
 
+// ---------- 圧縮（隔離・完全削除とは別の操作。バックアップ → 事前検証と一覧 → [1件ずつ] → 件数） ----------
+function compressWizard() {
+  const digestAtOpen = PLAN.plan_digest;
+  const steps = ["バックアップ", "事前検証と一覧", "1件ずつ確認", "件数の入力"];
+  const st = {backup: false, list_checked: false, targets: [], digest: null, excluded: new Set(), decisions: {}};
+  openDialog("承認した圧縮を実行する");
+  const selected = () => st.targets.filter(t => !st.excluded.has(t.key) && st.decisions[t.key] !== "no");
+
+  function step1() {
+    frame(steps, 0, [
+      el("div", {class: "note-box"}, el("b", {}, "この操作はファイルシステムの透過圧縮です。ファイルを消したり移したりはしません。"),
+        el("ul", {}, ...PLAN.compress_notes.map(n => el("li", {}, n)))),
+      el("p", {}, "念のため、復元できるバックアップはありますか？"), el("div", {id: "backupAdvice"})],
+      [cancelBtn(),
+       el("button", {type: "button", onclick: () => $("#backupAdvice").replaceChildren(el("div", {class: "note-box"},
+         "先にバックアップを取ってから、もう一度この画面を開いてください（外付けドライブやクラウドへのコピー、Windows の「ファイル履歴」など）。"))}, "まだない"),
+       el("button", {type: "button", class: "primary", onclick: () => { st.backup = true; step2(); }}, "ある")]);
+  }
+
+  async function step2() {
+    frame(steps, 1, [el("p", {class: "hint"}, "事前検証（全体ハッシュ・実体 ID・圧縮状態の確認）をしています…")], [cancelBtn()]);
+    let r;
+    try { r = await api("/api/compress/preview", {selected: PLAN.compress_items.map(it => it.key), plan_digest: digestAtOpen}); }
+    catch (e) { frame(steps, 1, [el("div", {class: "danger-box"}, el("b", {}, "実行できません: "), e.message)], [el("button", {type: "button", onclick: () => dlg.close()}, "閉じる")]); return; }
+    st.targets = r.targets; st.digest = r.digest;
+    const sum = el("p", {});
+    const chk = el("input", {type: "checkbox", id: "clistChecked"});
+    const next = el("button", {type: "button", class: "primary", disabled: true, onclick: () => { st.list_checked = true; step3(); }}, "次へ");
+    const refresh = () => {
+      const list = selected();
+      sum.replaceChildren("圧縮の対象 ", el("b", {}, `${list.length} 件（${human(list.reduce((a, t) => a + t.size, 0))}、約 ${human(list.reduce((a, t) => a + t.est_saved, 0))} 減の見込み）`),
+        "。すべて事前検証済みです。外したいものはチェックを外してください。");
+      next.disabled = !chk.checked || !list.length;
+    };
+    chk.addEventListener("change", refresh);
+    const rows = st.targets.map(t => {
+      const box = el("input", {type: "checkbox", checked: true, "aria-label": "対象にする: " + t.rel});
+      box.addEventListener("change", () => { box.checked ? st.excluded.delete(t.key) : st.excluded.add(t.key); refresh(); });
+      return el("tr", {}, el("td", {}, box), el("td", {class: "path mono"}, t.rel),
+        el("td", {class: "num"}, human(t.size)), el("td", {class: "num"}, "約 " + human(t.est_saved)), el("td", {}, t.method_label || t.method));
+    });
+    frame(steps, 1, [sum,
+      r.skipped.length ? el("div", {class: "danger-box"}, el("b", {}, `${r.skipped.length} 件は事前検証で外しました`),
+        el("ul", {}, ...r.skipped.map(x => el("li", {}, `${x.rel}: ${x.why}`)))) : null,
+      st.targets.length ? el("div", {class: "tablewrap"}, el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "対象"), el("th", {}, "圧縮するもの"), el("th", {class: "num"}, "サイズ"), el("th", {class: "num"}, "削減の見込み"), el("th", {}, "方式"))),
+        el("tbody", {}, ...rows))) : el("div", {class: "empty"}, "圧縮できる対象がありません。"),
+      el("label", {for: "clistChecked", style: "display:flex;gap:8px;align-items:center"}, chk, "上の一覧をすべて確認しました")],
+      [cancelBtn(), next]);
+    refresh();
+  }
+
+  function step3() {
+    const fl = selected().filter(t => t.flagged);
+    if (!fl.length) return step4();
+    const next = el("button", {type: "button", class: "primary", disabled: true, onclick: step4}, "次へ");
+    const refresh = () => { next.disabled = !fl.every(t => st.decisions[t.key]); };
+    frame(steps, 2, [el("p", {}, "リスクが低でないものです。1件ずつ決めてください。"),
+      ...fl.map(t => {
+        const yes = el("button", {type: "button", class: "yes"}, "圧縮する"), no = el("button", {type: "button", class: "no"}, "対象から外す");
+        const set = v => { st.decisions[t.key] = v; yes.setAttribute("aria-pressed", String(v === "yes")); no.setAttribute("aria-pressed", String(v === "no")); refresh(); };
+        yes.onclick = () => set("yes"); no.onclick = () => set("no");
+        return el("div", {class: "card", style: "grid-template-columns:minmax(0,1fr)"}, el("div", {class: "mono"}, t.rel), el("div", {}, t.reason), el("div", {class: "decide"}, yes, no));
+      })], [cancelBtn(), next]);
+    refresh();
+  }
+
+  function step4() {
+    const list = selected();
+    if (!list.length) { frame(steps, 3, [el("div", {class: "empty"}, "対象がすべて外されたため、何もしません。")], [el("button", {type: "button", onclick: () => dlg.close()}, "閉じる")]); return; }
+    const input = el("input", {type: "text", inputmode: "numeric", id: "ccountInput", autocomplete: "off", style: "max-width:10em"});
+    const go = el("button", {type: "button", class: "primary", disabled: true, onclick: () => run(input.value)}, `${list.length} 件を圧縮する`);
+    input.addEventListener("input", () => go.disabled = input.value.trim() !== String(list.length));
+    frame(steps, 3, [el("p", {}, "最終確認: ", el("b", {}, `${list.length} 件 / ${human(list.reduce((a, t) => a + t.size, 0))}`), " を圧縮します。"),
+      el("label", {class: "field", for: "ccountInput"}, `圧縮する件数を数字で入力してください（${list.length}）`, input)], [cancelBtn(), go]);
+    input.focus();
+  }
+
+  async function run(count) {
+    const list = selected();
+    frame(steps, steps.length, [el("p", {}, "圧縮しています…（大きいファイルは時間がかかります）")], []);
+    try {
+      const r = await api("/api/compress", {digest: st.digest, plan_digest: digestAtOpen, selected: list.map(t => t.key),
+        backup: st.backup, list_checked: st.list_checked, flagged_confirmed: list.filter(t => t.flagged).map(t => t.key), count});
+      const s = r.summary;
+      frame(steps, steps.length, [
+        el("div", {class: r.status === "complete" ? "note-box" : "danger-box"}, el("b", {},
+          `完了 ${s.done} 件 / 変更なし ${s.unchanged} 件 / 要確認 ${s.needs_check} 件 / 未処理 ${s.not_started} 件（状態: ${r.status}）`)),
+        el("p", {}, s.measured_files ? `実測（ディスク上のサイズの変化、ファイル単位）: ${human(s.measured_saved)} 減（${s.measured_files} 件）` : "実測: 不明（この環境では測れませんでした）"),
+        r.problems.length ? el("ul", {}, ...r.problems.map(x => el("li", {}, `${x.path}: ${x.status} ${x.why}`))) : null,
+        el("p", {class: "hint"}, "元に戻す（展開する）には「圧縮の記録」タブを使います。")],
+        [el("button", {type: "button", class: "primary", onclick: () => { dlg.close(); load(); }}, "閉じる")]);
+    } catch (e) {
+      frame(steps, steps.length, [el("div", {class: "danger-box"}, el("b", {}, "実行しませんでした: "), e.message)],
+        [el("button", {type: "button", onclick: () => dlg.close()}, "閉じる")]);
+    }
+  }
+  step1();
+}
+$("#compressBtn").onclick = compressWizard;
+
+async function loadCompressLogs() {
+  let r;
+  try { r = await api("/api/compress/logs"); } catch (e) { return setStatus(e.message, true); }
+  const box = $("#tab-clogs");
+  if (!r.logs.length) return box.replaceChildren(el("div", {class: "empty"}, "圧縮の記録はまだありません。"));
+  box.replaceChildren(...r.logs.map(l => el("div", {class: "card"},
+    el("div", {},
+      el("div", {class: "head"}, el("b", {}, l.name), el("span", {class: "pill"}, `状態 ${l.status}`),
+        el("span", {class: "pill low"}, `完了 ${l.summary.done}`), l.summary.restored ? el("span", {class: "pill"}, `展開済み ${l.summary.restored}`) : null,
+        l.summary.needs_check ? el("span", {class: "pill high"}, `要確認 ${l.summary.needs_check}`) : null),
+      el("dl", {class: "what"}, el("dt", {}, "記録"), el("dd", {class: "mono"}, l.log),
+        el("dt", {}, "ファイル"), el("dd", {class: "mono", style: "white-space:pre-wrap"}, l.files.map(f => `[${f.status}] ${f.path}${f.why ? " — " + f.why : ""}`).join("\n")))),
+    el("button", {type: "button", disabled: !l.summary.done, onclick: () => uncompressDialog(l)}, "展開して元に戻す…"))));
+}
+
+function uncompressDialog(l) {
+  openDialog("圧縮したものを展開して元に戻す");
+  frame(["確認"], 0, [el("p", {}, `${l.summary.done} 件を展開して、圧縮する前の状態に戻します。中身・名前・場所は変わりません。展開には空き容量が必要です。`)],
+    [cancelBtn(), el("button", {type: "button", class: "primary", onclick: async () => {
+      try { const r = await api("/api/uncompress", {log: l.log, confirmed: true});
+        frame(["確認"], 1, [el("div", {class: "note-box"}, `${r.restored} 件を展開しました。`), el("ul", {class: "log"}, ...r.log.map(x => el("li", {}, x)))],
+          [el("button", {type: "button", class: "primary", onclick: () => { dlg.close(); loadCompressLogs(); }}, "閉じる")]);
+      } catch (e) { setStatus(e.message, true); }
+    }}, "展開する")]);
+}
+
 for (const b of document.querySelectorAll(".tabs button")) b.onclick = () => {
   TAB = b.dataset.tab;
   for (const x of document.querySelectorAll(".tabs button")) x.setAttribute("aria-selected", String(x === b));
-  for (const t of ["proposals", "large", "info", "quarantine"]) $("#tab-" + t).hidden = t !== TAB;
+  for (const t of ["proposals", "large", "info", "quarantine", "clogs"]) $("#tab-" + t).hidden = t !== TAB;
   if (TAB === "quarantine") loadQuarantine();
+  if (TAB === "clogs") loadCompressLogs();
 };
 load();
 </script>

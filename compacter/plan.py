@@ -17,17 +17,20 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .compress import algorithm_hint, estimate_ratio
+from .compress import ALREADY_COMPRESSED, LIVE_DATA, algorithm_hint, estimate_ratio
+from .fscompress import Backend, get_backend
 from .config import Config
 from .context import TAG_LABEL, tags_for
 from .duplicates import COPY_NAME, choose_keep, find_duplicates
 from .junk import classify
 from .scanner import FileInfo, scan
 
-PLAN_VERSION = 3
+PLAN_VERSION = 4
 COMPRESS_MIN_SIZE = 64 * 1024
 COMPRESS_MAX_ESTIMATES = 2000
 COMPRESS_WORTH_RATIO = 0.8  # 20% 以上縮みそうなら提案する
+COMPRESS_MIN_SAVED = 64 * 1024  # 1ファイルあたり、これ以上縮みそうなものだけ提案する
+SKIP_SAMPLES = 20  # 対象外の理由ごとに、画面に出す例の数
 
 
 def _entry(f: FileInfo, h: str | None = None) -> dict:
@@ -108,6 +111,100 @@ def _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, inf
 def _pct(x: float) -> str:
     return "99% 以上" if x > 0.99 else f"{100 * x:.0f}%"
 
+def _compress_section(files, root, st, now, recent_hours, mode_of, taken, backend,
+                      proposals, info, compress_est) -> None:
+    """透過圧縮の提案（実行できる環境の recommended）と、見積もり・対象外の理由（情報）を作る。"""
+    cold = st["cold_days"] * 86400
+    unsupported = backend.unsupported_reason(root)
+    skipped: dict[tuple[str, str], list[str]] = defaultdict(list)
+
+    def skip(mode, why, f):
+        skipped[(mode, why)].append(str(f.path))
+
+    cands = []
+    for f in files:
+        mode = mode_of(f.path)[0]
+        if mode == "active" or f.size < COMPRESS_MIN_SIZE:
+            continue  # active は提案しない。小さいものは効果がないので理由も出さない
+        if f.path in taken:
+            skip(mode, "同じ plan で隔離・リンクの対象、または重複で残すファイルになっている", f)
+            continue
+        if now - f.mtime < recent_hours * 3600:
+            skip(mode, "最近更新された", f)
+            continue
+        if mode == "recommended" and now - f.mtime < cold:
+            skip(mode, f"最近 {st['cold_days']} 日以内に更新された（recommended は使われていないものだけ）", f)
+            continue
+        ext = f.path.suffix.lower()
+        if ext in ALREADY_COMPRESSED:
+            continue  # 既に圧縮された形式（画像・動画・zip など）はほとんど縮まない
+        if ext in LIVE_DATA:
+            skip(mode, "データベースや仮想マシンのイメージ（使用中に書き換えられることが多い）", f)
+            continue
+        if "sync" in tags_for(f.path, root):
+            skip(mode, "同期フォルダの中（クラウドとの同期に影響しうる）", f)
+            continue
+        cands.append((f, mode))
+    cands.sort(key=lambda x: -x[0].size)
+
+    runnable_dirs: dict[tuple[Path, int], list[tuple[FileInfo, float, int | None]]] = defaultdict(list)
+    est_dirs: dict[tuple[Path, str], list[tuple[FileInfo, float]]] = defaultdict(list)
+    for f, mode in cands[:COMPRESS_MAX_ESTIMATES]:
+        runnable = mode == "recommended" and unsupported is None and backend.method is not None
+        if runnable:
+            # 適用の条件（リンク数・属性など）を、見積もりより先に確かめる（3.8）
+            try:
+                why = backend.probe(f.path)
+            except OSError as e:
+                why = f"状態を確かめられない（{e}）"
+            if why:
+                skip(mode, why, f)
+                continue
+        r = estimate_ratio(f.path, backend.method if runnable else None)
+        if r is None:
+            continue
+        compress_est[f.path] = r
+        saved = int(f.size * (1 - r))
+        if r > COMPRESS_WORTH_RATIO or saved < COMPRESS_MIN_SAVED:
+            continue
+        if runnable:
+            runnable_dirs[(f.path.parent, f.dev)].append((f, r, backend.allocated(f.path)))
+        else:
+            est_dirs[(f.path.parent, mode)].append((f, r))
+
+    n = 0
+    for (d, dev), items in sorted(runnable_dirs.items(), key=lambda kv: -sum(f.size for f, _, _ in kv[1])):
+        total = sum(f.size for f, _, _ in items)
+        saved = int(sum(f.size * (1 - r) for f, r, _ in items))
+        n += 1
+        proposals.append({
+            "id": f"cmp-{n:04d}", "kind": "compress", "action": "compress", "mode": "recommended",
+            "dir": str(d), "volume": dev, "method": backend.method, "method_label": backend.label,
+            "files": [{**_entry(f), "est_ratio": round(r, 4), "allocated": a} for f, r, a in items],
+            "reason": (f"{len(items)} ファイルが平均 {_pct(saved / total)} 縮む見込み（分散した位置のサンプルでの推定）。"
+                       "ファイルの中身・名前・場所は変わりません"),
+            "risk": "low", "bytes_saved": saved, "estimated": True, "obvious": False, "approved": False,
+        })
+
+    for (d, mode), items in est_dirs.items():
+        total = sum(f.size for f, _ in items)
+        saved = int(sum(f.size * (1 - r) for f, r in items))
+        if mode == "archive":
+            why = "archive の圧縮（LZX）は、まだ実行には対応していません"
+        else:
+            why = unsupported or "この環境では実行できません"
+        info.append({
+            "kind": "compress", "dir": str(d), "mode": mode, "files": len(items),
+            "size": total, "bytes_saved_est": saved, "method": algorithm_hint(mode),
+            "reason": f"{len(items)} ファイルが平均 {_pct(saved / total)} 縮む見込み（推定）。実行しない理由: {why}",
+        })
+
+    for (mode, why), paths in skipped.items():
+        info.append({
+            "kind": "compress-skip", "mode": mode, "reason": why, "count": len(paths),
+            "examples": paths[:SKIP_SAMPLES], "size": 0,
+        })
+
 
 def build_plan(
     root: Path,
@@ -118,8 +215,16 @@ def build_plan(
     include_compress: bool = True,
     recent_hours: float = 24.0,
     min_dup_size: int | None = None,
+    backend: Backend | None = None,
 ) -> dict:
     root = root.resolve()
+    if include_compress and backend is None:
+        backend = get_backend(root)
+    compress_backend_info = None
+    if include_compress:
+        why = backend.unsupported_reason(root)
+        compress_backend_info = {"name": backend.name, "label": backend.label, "method": backend.method,
+                                 "available": why is None, "reason": why}
     cfg = config or Config()
     st = cfg.settings
     min_dup = st["min_dup_size"] if min_dup_size is None else min_dup_size
@@ -178,34 +283,17 @@ def build_plan(
                     continue
                 n = _dup_proposal(group, h, size, root, prefer, min_dup, mode_of, proposals, info, n)
 
-    # --- 圧縮の見積もり（recommended / archive のみ。実行は次の段階） ---
+    # --- 圧縮（recommended は透過圧縮の提案、archive と非対応の環境は見積もりの情報だけ） ---
     compress_est: dict[Path, float] = {}
     if include_compress:
-        cold = st["cold_days"] * 86400
-        cands = []
-        for f in res.files:
-            mode = mode_of(f.path)[0]
-            if mode == "active" or f.size < COMPRESS_MIN_SIZE or f.path in junk_paths:
-                continue
-            if mode == "recommended" and now - f.mtime < cold:
-                continue
-            cands.append((f, mode))
-        cands.sort(key=lambda x: -x[0].size)
-        by_dir: dict[tuple[Path, str], list[tuple[FileInfo, float]]] = defaultdict(list)
-        for f, mode in cands[:COMPRESS_MAX_ESTIMATES]:
-            r = estimate_ratio(f.path)
-            if r is not None:
-                compress_est[f.path] = r
-                if r <= COMPRESS_WORTH_RATIO:
-                    by_dir[(f.path.parent, mode)].append((f, r))
-        for (d, mode), items in by_dir.items():
-            total = sum(f.size for f, _ in items)
-            saved = int(sum(f.size * (1 - r) for f, r in items))
-            info.append({
-                "kind": "compress", "dir": str(d), "mode": mode, "files": len(items),
-                "size": total, "bytes_saved_est": saved, "method": algorithm_hint(mode),
-                "reason": f"{len(items)} ファイルが平均 {_pct(saved / total)} 縮む見込み（先頭 1 MB での推定）",
-            })
+        # 同じ plan の中で、隔離・リンクの対象と残すファイルは圧縮の対象にしない
+        taken = set(junk_paths)
+        for p in proposals:
+            taken.update(Path(r["path"]) for r in p.get("remove") or [])
+            if p.get("keep"):
+                taken.add(Path(p["keep"]["path"]))
+        _compress_section(res.files, root, st, now, recent_hours, mode_of, taken, backend,
+                          proposals, info, compress_est)
 
     proposals.sort(key=lambda p: -p["bytes_saved"])
     info.sort(key=lambda x: -(x.get("bytes_saved_est") or x.get("size", 0) * (len(x.get("files", [])) or 1)))
@@ -232,8 +320,11 @@ def build_plan(
             "files_scanned": len(res.files),
             "total_size": sum(f.size for f in res.files),
             "proposals": len(proposals),
-            "bytes_saved_if_all": sum(p["bytes_saved"] for p in proposals),
-            "bytes_saved_compress_est": sum(x.get("bytes_saved_est", 0) for x in info if x["kind"] == "compress"),
+            # 隔離・リンクで確実に減る量。圧縮は推定なので別に数える
+            "bytes_saved_if_all": sum(p["bytes_saved"] for p in proposals if p["kind"] != "compress"),
+            "bytes_saved_compress_est": (sum(x.get("bytes_saved_est", 0) for x in info if x["kind"] == "compress")
+                                         + sum(p["bytes_saved"] for p in proposals if p["kind"] == "compress")),
+            "compress_backend": compress_backend_info,
         },
         "errors": [{"path": str(p), "error": e} for p, e in errors],
         "proposals": proposals,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 shin2225
-"""コマンドライン: scan → review → apply（→ undo）。"""
+"""コマンドライン: scan → review → apply（→ undo / purge）、compress（→ uncompress）。"""
 from __future__ import annotations
 
 import argparse
@@ -37,7 +37,11 @@ def _fix_console_encoding() -> None:
 
 def cmd_scan(a) -> int:
     cpath = _config_path(a)
-    cfg = load_config(cpath)
+    try:
+        cfg = load_config(cpath)
+    except ValueError as e:  # tomllib.TOMLDecodeError も ValueError
+        print(f"設定ファイル {cpath} を読めません: {e}")
+        return 1
     plan = build_plan(Path(a.root), config=cfg, prefer=[Path(p) for p in a.prefer],
                       include_junk=not a.no_junk, include_duplicates=not a.no_dup,
                       include_compress=not a.no_compress,
@@ -50,8 +54,13 @@ def cmd_scan(a) -> int:
     obvious = [p for p in plan["proposals"] if p.get("obvious")]
     if obvious:
         print(f"  うち明らかに不要なもの: {len(obvious)} 件 / {human(sum(p['bytes_saved'] for p in obvious))}")
+    ncmp = sum(1 for p in plan["proposals"] if p["kind"] == "compress")
     if st["bytes_saved_compress_est"]:
-        print(f"圧縮の見積もり: 約 {human(st['bytes_saved_compress_est'])} 減（実行は未実装）")
+        print(f"圧縮の見積もり: 約 {human(st['bytes_saved_compress_est'])} 減（推定）"
+              + (f" / 実行できる圧縮の提案: {ncmp} 件" if ncmp else ""))
+    cb = st.get("compress_backend")
+    if cb and not cb["available"]:
+        print(f"  圧縮を実行しない理由: {cb['reason']}")
     if plan["errors"]:
         print(f"読めなかったもの: {len(plan['errors'])} 件（plan の errors を参照）")
     print()
@@ -109,7 +118,10 @@ def cmd_apply(a) -> int:
         print(f"plan に問題があるため、何もせずに中止しました: {e}")
         return 1
     if not items:
-        print("承認済みの提案がありません。先に review を実行してください。")
+        if any(p.get("approved") and p.get("kind") == "compress" for p in plan["proposals"]):
+            print("承認済みの隔離の提案はありません（圧縮は compress コマンドで実行します）。")
+        else:
+            print("承認済みの提案がありません。先に review を実行してください。")
         return 1
     quarantine = Path(a.quarantine) if a.quarantine else None
     if a.dry_run:
@@ -165,6 +177,96 @@ def cmd_purge(a) -> int:
         print(f"何もせずに中止しました: {e}")
         return 1
     print(f"\n完全に削除しました: {n} 件")
+    return 0
+
+
+def cmd_compress(a) -> int:
+    from . import compressor
+    from .fscompress import get_backend
+    plan_path = Path(a.plan)
+    plan = load_plan(plan_path)
+    digest = plan_digest(plan)
+    try:
+        items = compressor.compress_items(plan)
+    except PlanError as e:
+        print(f"plan に問題があるため、何もせずに中止しました: {e}")
+        return 1
+    if not items:
+        print("承認済みの圧縮の提案がありません。先に review で圧縮の提案を承認してください。")
+        return 1
+    import os
+    # 走査ルートからの相対パスでも、カレントからのパス・絶対パスでも指定できる
+    excluded = {confirm_norm(x) for x in a.exclude} | {confirm_norm(os.path.abspath(x)) for x in a.exclude}
+    keys = {it["key"] for it in items if confirm_norm(it["path"]) not in excluded
+            and confirm_norm(it["rel"]) not in excluded}
+    if len(keys) < len(items):
+        print(f"--exclude で {len(items) - len(keys)} 件を対象から外しました。")
+    backend = get_backend(Path(plan["root"]))
+    print("事前検証（全体ハッシュ・実体 ID・圧縮状態の確認）をしています…")
+    try:
+        prep = compressor.prepare(plan, backend, only=keys, expected_digest=digest)
+    except PlanError as e:
+        print(f"何もせずに中止しました: {e}")
+        return 1
+    for s_ in prep["skipped"]:
+        print(f"対象外: {s_['rel']}: {s_['why']}")
+    if a.dry_run:
+        print(f"\n(dry-run) 圧縮できる対象: {len(prep['targets'])} 件。何も変更していません。")
+        return 0
+    selected = confirm.run_compress(prep["targets"], ask=input, out=print)
+    if not selected:
+        return 1
+    targets = [t for t in prep["targets"] if t["key"] in {x["key"] for x in selected}]
+    try:
+        log = compressor.run(load_plan(plan_path), backend, targets, compressor.targets_digest(targets),
+                             expected_plan_digest=digest)
+    except PlanError as e:
+        print(f"何もせずに中止しました: {e}")
+        return 1
+    sm = compressor.summary(log)
+    print(f"\n完了 {sm['done']} 件 / 変更なし {sm['unchanged']} 件 / 要確認 {sm['needs_check']} 件 / "
+          f"未処理 {len(targets) - len(log['files'])} 件 / 状態: {log['status']}")
+    if sm["measured_files"]:
+        print(f"実測（ディスク上のサイズの変化、ファイル単位）: {human(sm['measured_saved'])} 減（{sm['measured_files']} 件）")
+    for r in log["files"]:
+        if r["status"] not in {"done"}:
+            print(f"  {r['status']}: {r['path']} {r.get('why', '')}")
+    print(f"元に戻す（展開）: python -m compacter uncompress \"{log['log_path']}\"")
+    return 0 if log["status"] == "complete" else 2
+
+
+def confirm_norm(p: str) -> str:
+    import os
+    return os.path.normcase(os.path.normpath(p))
+
+
+def cmd_uncompress(a) -> int:
+    from . import compressor
+    from .fscompress import get_backend
+    log = compressor.load_log(Path(a.log))
+    done = [r for r in log["files"] if r["status"] == "done"]
+    if not done:
+        print("展開できる（圧縮に成功した）記録がありません。")
+        return 1
+    print(f"{len(done)} 件を展開して、圧縮する前の状態に戻します（中身は変わりません）。")
+    if not a.dry_run and input("  続けますか? [yes/no] ").strip().lower() not in {"yes", "y"}:
+        print("中止しました。何も変更していません。")
+        return 1
+    n = compressor.uncompress(Path(a.log), get_backend(Path(log["root"])), dry_run=a.dry_run)
+    print(f"展開: {n} 件")
+    return 0
+
+
+def cmd_compress_status(a) -> int:
+    from . import compressor
+    from .fscompress import get_backend
+    log = compressor.load_log(Path(a.log))
+    print(f"記録: {a.log}（状態: {log['status']}）")
+    for x in compressor.check_log(Path(a.log), get_backend(Path(log["root"]))):
+        cur = x.get("current") or (
+            f"同じ実体: {x.get('same_file')} / 圧縮: {'不明' if x.get('compressed') is None else x['compressed']} / "
+            f"内容が同じ: {x.get('hash_ok')} / ディスク上: {human(x['allocated']) if x.get('allocated') is not None else '不明'}")
+        print(f"  [{x['status']}] {x['path']}\n      今: {cur}")
     return 0
 
 
@@ -233,6 +335,21 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("manifest")
     s.set_defaults(func=cmd_purge)
 
+    s = sub.add_parser("compress", help="承認済みの圧縮の提案を、確認したうえで透過圧縮する（中身は変わらない）")
+    s.add_argument("plan")
+    s.add_argument("--exclude", action="append", default=[], help="対象から外すファイル（パス。複数指定可）")
+    s.add_argument("--dry-run", action="store_true", help="事前検証だけをして、何も変更しない")
+    s.set_defaults(func=cmd_compress)
+
+    s = sub.add_parser("uncompress", help="圧縮の記録をもとに、展開して元に戻す")
+    s.add_argument("log")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_uncompress)
+
+    s = sub.add_parser("compress-status", help="圧縮の記録と、各ファイルの今の状態を表示する（読み取りのみ）")
+    s.add_argument("log")
+    s.set_defaults(func=cmd_compress_status)
+
     s = sub.add_parser("gui", help="設定ファイル（compacter.toml）を画面で編集する")
     s.add_argument("-c", "--config", help=f"設定ファイル（既定: {DEFAULT_CONFIG}）")
     s.add_argument("--port", type=int, default=0, help="待ち受けるポート（既定: 空いているもの）")
@@ -245,6 +362,6 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_suggest)
 
     a = ap.parse_args(argv)
-    if a.cmd in {"scan", "apply", "undo", "purge"}:
+    if a.cmd in {"scan", "apply", "undo", "purge", "compress", "uncompress"}:
         print(ALPHA_NOTICE + "\n")
     return a.func(a)

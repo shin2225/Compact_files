@@ -43,7 +43,12 @@ QUARANTINE_DIR = ".compacter_quarantine"
 DATA_DIR = "data"  # 隔離データはこの下に置く。manifest などの管理用ファイルとは階層を分ける
 
 # 提案として実行できる (kind, action) の組み合わせ。これ以外は拒否する
-ALLOWED_ACTIONS = {("junk", "quarantine"), ("duplicate", "quarantine"), ("duplicate", "link")}
+ALLOWED_ACTIONS = {("junk", "quarantine"), ("duplicate", "quarantine"), ("duplicate", "link"), ("compress", "compress")}
+# 隔離フォルダへ移す操作（apply が扱うもの）。圧縮は apply では扱わない
+QUARANTINE_ACTIONS = frozenset({"quarantine", "link"})
+# 圧縮の提案で実行できる方式とモード（初回は NTFS の LZNT1 を recommended でだけ）
+COMPRESS_METHODS = frozenset({"lznt1"})
+COMPRESS_MODES = frozenset({"recommended"})
 # purge が受け付ける「完了した隔離」の記録の種類。ALLOWED_ACTIONS とは独立させる
 # （提案の種類を増やしても、purge で消せるものが勝手に増えないようにする）
 PURGEABLE_ACTIONS = frozenset({("junk", "quarantine"), ("duplicate", "quarantine"), ("duplicate", "link")})
@@ -155,6 +160,26 @@ def validate_plan(plan: dict) -> None:
         kind, action, pid = p.get("kind"), p.get("action"), p.get("id")
         if not pid or (kind, action) not in ALLOWED_ACTIONS:
             raise PlanError(f"[{pid}] 実行できない種類と操作の組み合わせ: {kind} / {action}")
+        if kind == "compress":
+            # 圧縮は remove / keep を持たない独立した操作。対象は files に入る
+            if p.get("remove") or p.get("keep"):
+                raise PlanError(f"[{pid}] 圧縮の提案に、消す・残すファイルが指定されている")
+            if p.get("obvious"):
+                raise PlanError(f"[{pid}] 「明らかに不要」は不要ファイルにしか付けられない")
+            if p.get("method") not in COMPRESS_METHODS:
+                raise PlanError(f"[{pid}] 実行できない圧縮方式: {p.get('method')}")
+            if p.get("mode") not in COMPRESS_MODES:
+                raise PlanError(f"[{pid}] このモードでは圧縮を実行しない: {p.get('mode')}")
+            if not p.get("files"):
+                raise PlanError(f"[{pid}] 対象のファイルがない")
+            for f in p["files"]:
+                if not f.get("path") or f.get("size") is None or f.get("mtime") is None:
+                    raise PlanError(f"[{pid}] 対象のファイルの情報が足りない")
+                n = _norm(f["path"])
+                if n in seen:
+                    raise PlanError(f"同じファイルが複数の提案に含まれている（{seen[n]} と {pid}）: {f['path']}")
+                seen[n] = pid
+            continue
         if not p.get("remove"):
             raise PlanError(f"[{pid}] 対象のファイルがない")
         if p.get("obvious") and kind != "junk":
@@ -177,7 +202,7 @@ def validate_plan(plan: dict) -> None:
                 raise PlanError(f"[{pid}] 消すファイルと残すファイルが同じ: {r['path']}")
     clash = keeps & set(seen)
     if clash:
-        raise PlanError(f"ある提案で残すファイルが、別の提案で消す対象になっている: {sorted(clash)[0]}")
+        raise PlanError(f"ある提案で残すファイルが、別の提案の対象（消す・圧縮する）になっている: {sorted(clash)[0]}")
 
 
 def verify(p: dict, root: Path | None = None, byte_compare: bool = False) -> dict[str, str | None]:
@@ -276,7 +301,7 @@ def apply_plan(
     qdir = _new_qdir(qbase)
     mpath = qdir / "manifest.json"
     manifest = {
-        "version": MANIFEST_VERSION, "root": str(root), "quarantine": str(qdir),
+        "version": MANIFEST_VERSION, "record_type": RECORD_TYPE, "root": str(root), "quarantine": str(qdir),
         "created_at": datetime.now(timezone.utc).isoformat(), "dry_run": dry_run,
         "status": "in_progress", "moved": [], "skipped": [], "purged": [],
     }
@@ -287,7 +312,8 @@ def apply_plan(
             _write_json(mpath, manifest)
 
     todo = []
-    for p in (x for x in plan["proposals"] if x.get("approved")):
+    # 隔離フォルダへ移すのは quarantine / link だけ。圧縮の提案は apply では決して扱わない
+    for p in (x for x in plan["proposals"] if x.get("approved") and x.get("action") in QUARANTINE_ACTIONS):
         for path_s, why in verify(p, root, byte_compare).items():
             if only is not None and item_key(p["id"], p["action"], path_s) not in only:
                 continue
@@ -511,6 +537,8 @@ def purge_candidates(m: dict, manifest_path: Path) -> tuple[list[dict], list[dic
     def refuse_all(why):
         return [], [{**x, "why": why} for x in items if x.get("status") != "restored"]
 
+    if m.get("record_type", RECORD_TYPE) != RECORD_TYPE or Path(manifest_path).name != "manifest.json":
+        return refuse_all("隔離の記録ではありません（圧縮などの記録は完全削除の対象外）")
     if m.get("version") != MANIFEST_VERSION:
         return refuse_all("旧形式の記録のため、自動では削除しません（中身を確認して手動で扱ってください）")
     if _norm(m.get("quarantine", "")) != _norm(qdir) or not _no_links_in_path(qdir):
@@ -534,6 +562,8 @@ def purge(manifest_path: Path, only: set[str], expected_digest: str | None = Non
     if expected_digest is not None and manifest_digest(manifest_path) != expected_digest:
         raise PlanError("確認を始めてから記録（manifest）が変わっています。もう一度確認し直してください")
     m = load_manifest(manifest_path)
+    if m.get("record_type", RECORD_TYPE) != RECORD_TYPE or manifest_path.name != "manifest.json":
+        raise PlanError("隔離の記録（manifest.json）ではないため、完全削除は行いません")
     qdir = manifest_path.parent
     ok, _ = purge_candidates(m, manifest_path)
     n = 0

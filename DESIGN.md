@@ -1,6 +1,6 @@
 # Compacter 設計書
 
-> 状態: **alpha 版（0.2.0a1）**。設計と記録の形式は、今後のレビューや実機での確認に応じて変わります。
+> 状態: **alpha 版（0.3.0a1）**。設計と記録の形式は、今後のレビューや実機での確認に応じて変わります。
 
 ファイルの冗長性を減らし、ストレージを効率よく使うためのツール。
 
@@ -45,7 +45,7 @@ flowchart LR
 | 目的 | 散らかりを減らす | 安全な範囲で効率を上げる | 容量の効率と壊れにくさ |
 | 不要ファイル | 提案 | 提案（明らかに不要なものは一括で処理できる） | 提案 |
 | 同じ側の中の重複 | 隔離を提案。**すべて1件ずつ確認**（リスク中） | 名前が同じかコピー名ならリスク低、違えばリスク中 | **ハードリンクで実体を共有**（パスは残る）し、読み取り専用にする |
-| 圧縮 | しない | `cold_days`（既定 180 日）以上更新のないファイルを軽く圧縮 | 強く圧縮 |
+| 圧縮 | しない | `cold_days`（既定 180 日）以上更新のないファイルを、NTFS の透過圧縮（LZNT1）で圧縮する提案（Windows・NTFS のみ実行できる。他は見積もりだけ） | 強く圧縮（LZX。今は見積もりだけ） |
 | 既定 | 設定していないフォルダの既定（安全側） | ― | 明示したときだけ。強さの既定はレベル1 |
 
 - **archive の強さ**: レベル1（ファイルごとの圧縮と実体共有。壊れにくさ優先・既定） / 2（部分一致の差分保存。未実装） / 3（似たファイルのまとめ圧縮。未実装）。
@@ -113,34 +113,42 @@ flowchart LR
 
 ## 3. plan.json（提案）の形式
 
+plan は version 4。古い版の plan は読み込まず、scan のやり直しを求める。
+
 ```json
 {
-  "version": 1,
+  "version": 4,
   "root": "/path/to/scan",
   "created_at": "...",
+  "stats": {"compress_backend": {"name": "ntfs", "method": "lznt1", "available": true, "reason": null}},
   "proposals": [
     {
-      "id": "dup-0001",
-      "kind": "duplicate",
-      "remove": [{"path": "...", "size": 123, "mtime": 0, "hash": "..."}],
-      "keep":   {"path": "...", "size": 123, "mtime": 0, "hash": "..."},
-      "reason": "keep と内容が完全に一致（blake2b）",
-      "risk": "low",
-      "bytes_saved": 123
+      "id": "dup-0001", "kind": "duplicate", "action": "quarantine",
+      "remove": [{"path": "...", "size": 123, "mtime": 0, "dev": 1, "ino": 2, "hash": "..."}],
+      "keep":   {"path": "...", "size": 123, "mtime": 0, "dev": 1, "ino": 3, "hash": "..."},
+      "reason": "残すファイルと内容が完全に一致（blake2b）", "risk": "low", "bytes_saved": 123
     },
     {
-      "id": "junk-0001",
-      "kind": "junk",
-      "rule": "temp",
-      "remove": [{"path": "...", "size": 10, "mtime": 0}],
-      "keep": null,
-      "reason": "一時ファイル（*.tmp）",
-      "risk": "low",
-      "bytes_saved": 10
+      "id": "junk-0001", "kind": "junk", "action": "quarantine", "rule": "temp",
+      "remove": [{"path": "...", "size": 10, "mtime": 0, "dev": 1, "ino": 4}], "keep": null,
+      "reason": "一時ファイル（*.tmp）", "risk": "low", "bytes_saved": 10
+    },
+    {
+      "id": "cmp-0001", "kind": "compress", "action": "compress", "mode": "recommended",
+      "method": "lznt1", "dir": "...", "volume": 1,
+      "files": [{"path": "...", "size": 1048576, "mtime": 0, "dev": 1, "ino": 5, "est_ratio": 0.4, "allocated": 1048576}],
+      "reason": "1 ファイルが平均 60% 縮む見込み（分散した位置のサンプルでの推定）", "risk": "low",
+      "bytes_saved": 629145, "estimated": true
     }
+  ],
+  "info": [
+    {"kind": "compress-skip", "mode": "recommended", "reason": "ハードリンクが複数ある", "count": 3, "examples": ["..."]}
   ]
 }
 ```
+
+- 圧縮の提案は `remove` と `keep` を持たない。対象は `files` に入る（隔離の仕組みに流れ込まないようにするため）。
+- `bytes_saved_if_all`（承認したときに確実に減る量）は隔離・リンクだけで数え、圧縮は推定として `bytes_saved_compress_est` に分ける。
 
 ## 4. review（確認の画面）
 
@@ -206,6 +214,33 @@ flowchart LR
 
 確認文字列は、ステップ3で外したあとの実際の件数から作る。対象のフォルダ名と件数に結びついているため、別の操作をうっかり確認することがない。
 
+## 5.5 圧縮の実行（透過圧縮）
+
+作業指示書 [docs/HANDOFF-compress.md](docs/HANDOFF-compress.md) に沿って実装した。**初回は Windows・NTFS の LZNT1 を `recommended` でだけ実行する。** Linux（btrfs を含む）と macOS、`archive`（LZX）は見積もりと「実行しない理由」の表示だけ。
+
+```mermaid
+flowchart LR
+  S[scan<br/>見積もり・適用条件の確認] --> R[review<br/>フォルダ単位で承認]
+  R --> P[事前検証<br/>全体ハッシュ・実体 ID・状態]
+  P --> C[確認<br/>バックアップ → 一覧 → 件数]
+  C --> X[実行<br/>開いたハンドルで再検証して圧縮]
+  X --> U[uncompress<br/>展開して元に戻す]
+```
+
+- **別の操作**: `kind: "compress"` / `action: "compress"`。`ALLOWED_ACTIONS` には入るが、`PURGEABLE_ACTIONS` には入れない。`apply`（隔離）は圧縮の提案を扱わず、`compress` は隔離・リンク・削除の関数を呼ばない（テストでモックして確かめている）。
+- **対象から外すもの**（理由を付けて `info` の `compress-skip` に出す）: active、最近更新されたもの、同じ plan で隔離・リンクの対象または残すファイル、リンク数が 2 以上、既に圧縮済み・WOF などの再解析ポイント・スパース・暗号化（EFS）・オフライン・クラウドのプレースホルダー・システム・読み取り専用、DB や VM のイメージ、同期フォルダの中、30 GB を超えるもの。既に圧縮された形式（画像・動画・zip など）は見積もりもしない。
+- **見積もり**: 先頭・中間・末尾の 4 か所から 256 KiB ずつ取り、NTFS 圧縮の単位（64 KiB）とクラスタ（4 KiB）を考慮して概算する。LZNT1 の代わりに zlib（レベル1）を使うため、実際より良く見積もることがある。削減率 20% 以上かつ 64 KiB 以上のものだけを提案する。推定と実測（`GetCompressedFileSizeW`）は分けて表示する。
+- **実行**（`compacter/compressor.py`、`compacter/fscompress.py`）:
+  1. `CreateFileW` で、他のプロセスには読み取りだけを許して開く（書き込み・名前の変更・削除は共有しない）。再解析ポイントは辿らない。
+  2. そのハンドルで、実体 ID（`os.fstat`）、種別、リンク数、サイズ、mtime、属性、最終パス（`GetFinalPathNameByHandleW` が走査ルートの中の元のパスと一致するか）を確かめる。
+  3. そのハンドルで全体ハッシュを取り、事前検証のときと同じかを確かめる。
+  4. `SetFileTime` で更新日時が変わらないようにしてから、**その同じハンドル**に `DeviceIoControl(FSCTL_SET_COMPRESSION)` だけを呼ぶ。
+  5. 圧縮状態（`FSCTL_GET_COMPRESSION`）、全体ハッシュ、実体 ID、サイズ、mtime を確かめる。確かめられなければ成功にしない。
+- **承認の結び付け**: 事前検証した対象（パス・実体 ID・ハッシュ）のダイジェストに承認を結び付ける。plan のダイジェストも確かめる。GUI では事前検証の結果をサーバー側に持ち、画面から送られた対象がその中にあるかを検証する。
+- **記録**: `<隔離フォルダ>/compress/<日時>/compress-log.json`（`record_type: "compress"`）。隔離の manifest とは型も場所も別。処理の前に作り、1件ごとに `pending → compressing → done / unchanged / needs_check` を書く。書けなければ始めない。失敗・中断・ハッシュの不一致があれば以降を止める。`purge` は、この記録を `manifest.json` という名前に置き換えられても型で拒否する。
+- **元に戻す**: `done` のものだけを、実体 ID・ハッシュ・圧縮状態・空き容量を確かめてから、同じハンドルで展開する。`needs_check` などは自動では戻さない。`compress-status` で、再起動のあとでも各ファイルの今の状態を読み取りだけで確かめられる。
+- **使わないもの**: パスを引数に取る外部コマンド（`compact.exe`、`btrfs`）。元のパスに対する unlink・truncate・rename・置き換え、隔離へのフォールバック。
+
 ## 6. 対応 OS
 
 主な対象は Windows と Linux。macOS はできる範囲で対応する。
@@ -218,6 +253,7 @@ flowchart LR
 | 読み取り専用属性 | Windows で削除を妨げるため、`purge` のときだけ外してから再試行する |
 | コンソール | 日本語が文字化けしないよう UTF-8 に切り替える |
 | mtime | FAT/exFAT の 2 秒単位に合わせ、2 秒までの差を許す |
+| 透過圧縮 | Windows・NTFS（クラスタ 4 KB 以下）の LZNT1 だけを実行する。Linux（btrfs・ext4 など）と macOS は見積もりと理由の表示だけ。btrfs は reflink やスナップショットとの共有が外れて容量が増えることがあるため、判定できるまで実行しない |
 | OS ごとのジャンク | Windows: `Thumbs.db`、Office の `~$*`。macOS: `.DS_Store`、`._*`。Linux（KDE）: `.directory`。Windows の `desktop.ini` はフォルダの設定を持つため対象外 |
 
 ## 7. GUI（設定の編集）
@@ -239,6 +275,7 @@ flowchart LR
 - **サーバー側でも検証する**（`confirm.validate_web_confirmation`）。画面を経由せずに API を直接呼んでも、手順の確認が揃っていなければ拒否する。
 - 一覧の確認の前に dry-run で再検証し、走査後に変わったものは自動で対象から外して、その理由を表示する。
 - 「隔離フォルダ」タブから、元に戻すことと、完全に削除することができる。完全削除しないもの（残すファイルが消えたなど）は理由を表示する。
+- 圧縮の提案は別のカード（「見積もり段階」の印）で表示する。「承認した圧縮を実行する」は隔離とは別のウィザードで、事前検証のあとにファイル単位でチェックを外せる（件数と削減の見込みを計算し直す）。「圧縮の記録」タブから展開して元に戻せる。この環境で実行できないときは、その理由を画面の上部に表示する。
 
 ## 8. 今後の拡張
 
@@ -247,5 +284,5 @@ flowchart LR
 - reflink と hardlink による重複排除（ファイルを消さずに容量だけを減らす）
 - 内容に応じた可変長チャンク（FastCDC）による部分一致の検出
 - 類似ファイルの検出（テキストは MinHash / SimHash、画像は pHash）
-- 圧縮の実行（Windows: `compact.exe`、Linux: btrfs の zstd）。今は見積もりだけ。作業指示書: [docs/HANDOFF-compress.md](docs/HANDOFF-compress.md)（レビュー反映済み・実装待ち）
+- 圧縮の実行の拡張: archive の LZX（WOF）、btrfs の zstd（共有 extent を判定できるようになってから）。初回の NTFS（LZNT1）は実装済みで、Windows 実機での確認待ち（[docs/VERIFY-compress-windows.md](docs/VERIFY-compress-windows.md)）
 - archive レベル2・3

@@ -94,10 +94,13 @@ class Config:
     def from_dict(cls, d: dict) -> "Config":
         settings = dict(DEFAULT_SETTINGS)
         settings.update({k: int(v) for k, v in (d.get("settings") or {}).items() if k in DEFAULT_SETTINGS})
+        raw = d.get("folders") or d.get("folder") or []
+        if not isinstance(raw, list) or not all(isinstance(f, dict) for f in raw):
+            raise ValueError("設定ファイルの形式が違います。フォルダは [[folder]] の表で、path と mode を書いてください")
         folders = [
             FolderRule(path=str(f["path"]), mode=f.get("mode", "active"),
                        level=int(f.get("level", 1)), note=str(f.get("note", "")))
-            for f in (d.get("folders") or d.get("folder") or [])
+            for f in raw
             if str(f.get("path", "")).strip()
         ]
         c = cls(default_mode=d.get("default_mode", "active"), settings=settings, folders=folders)

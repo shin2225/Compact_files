@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 RISK_LABEL = {"low": "低", "medium": "中", "high": "高"}
-KIND_LABEL = {"duplicate": "重複", "junk": "不要ファイル"}
+KIND_LABEL = {"duplicate": "重複", "junk": "不要ファイル", "compress": "圧縮"}
 
 
 def human(n: int) -> str:
@@ -29,7 +29,24 @@ def _rel(path: str, root: str) -> str:
         return path
 
 
+def describe_compress(p: dict, root: str) -> str:
+    lines = [
+        f"[{p['id']}] 圧縮（{p.get('method_label', p.get('method'))}）  モード: {p.get('mode', '-')}"
+        f"  リスク: {RISK_LABEL.get(p['risk'], p['risk'])}  削減の見込み: 約 {human(p['bytes_saved'])}（推定）",
+        f"  フォルダ  : {_rel(p['dir'], root)}（{len(p['files'])} ファイル）",
+    ]
+    for f in p["files"][:10]:
+        lines.append(f"    - {Path(f['path']).name}  ({human(f['size'])}, 約 {100 * (1 - f.get('est_ratio', 1)):.0f}% 減の見込み)")
+    if len(p["files"]) > 10:
+        lines.append(f"    …ほか {len(p['files']) - 10} ファイル")
+    lines.append(f"  理由      : {p['reason']}")
+    lines.append("  変わらない: 中身・名前・場所（ディスク上のサイズだけが変わる。展開して元に戻せる）")
+    return "\n".join(lines)
+
+
 def describe(p: dict, root: str) -> str:
+    if p.get("kind") == "compress":
+        return describe_compress(p, root)
     lines = [
         f"[{p['id']}] {KIND_LABEL.get(p['kind'], p['kind'])}"
         f"  モード: {p.get('mode', '-')}  リスク: {RISK_LABEL.get(p['risk'], p['risk'])}"
@@ -53,7 +70,9 @@ def summary(plan: dict) -> str:
     approved = [p for p in props if p.get("approved")]
     return (
         f"提案 {len(props)} 件 / 承認 {len(approved)} 件 / "
-        f"承認分の削減 {human(sum(p['bytes_saved'] for p in approved))}"
+        f"承認分の削減 {human(sum(p['bytes_saved'] for p in approved if p['kind'] != 'compress'))}"
+        + (f"（ほかに圧縮で約 {human(sum(p['bytes_saved'] for p in approved if p['kind'] == 'compress'))} 減の見込み）"
+           if any(p["kind"] == "compress" for p in approved) else "")
     )
 
 
@@ -132,12 +151,19 @@ INFO_LABEL = {
     "duplicate-keep-both": "まとめないほうがよい重複",
     "duplicate-other-volume": "別ドライブの重複",
     "duplicate-extra-data": "本文以外のデータがある重複（まとめない）",
-    "compress": "圧縮の見積もり（実行は未実装）",
+    "compress": "圧縮の見積もり（この環境・モードでは実行しない）",
+    "compress-skip": "圧縮しないファイル",
 }
 
 
 def describe_info(x: dict, root: str) -> str:
     head = f"[{INFO_LABEL.get(x['kind'], x['kind'])}]"
+    if x["kind"] == "compress-skip":
+        lines = [f"{head} {x['count']} ファイル  モード: {x['mode']}", f"  理由: {x['reason']}"]
+        lines += [f"  - {_rel(f, root)}" for f in x["examples"][:5]]
+        if x["count"] > 5:
+            lines.append(f"  …ほか {x['count'] - 5} ファイル")
+        return "\n".join(lines)
     if x["kind"] == "compress":
         return (f"{head} {_rel(x['dir'], root)}  モード: {x['mode']}\n"
                 f"  {x['reason']}  約 {human(x['bytes_saved_est'])} 減 / 方式の目安: {x['method']}")

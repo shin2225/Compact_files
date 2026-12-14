@@ -1,7 +1,8 @@
 # 作業指示書: 圧縮の実行（ファイルシステムの透過圧縮）
 
-> 状態: **Codex のレビューと再レビュー（[Issue #1](https://github.com/shin2225/Compact_files/issues/1)）を反映済み。実装待ち。**
-> 担当: Claude Code（Windows / Linux の実機で動かせる環境）
+> 状態: **初回の範囲（NTFS・LZNT1・recommended）を実装済み（0.3.0a1）。Windows 実機での確認待ち。**
+> Codex のレビューと再レビュー（[Issue #1](https://github.com/shin2225/Compact_files/issues/1)）を反映した指示書に沿って実装した。新しいレビューが届かなかったため、追加のレビューを待たずに実装した。
+> 実装: `compacter/fscompress.py`（OS ごとの実装）、`compacter/compressor.py`（事前検証・実行・展開・記録）、`compacter/confirm.py`（確認）、`compacter/cli.py`（`compress` / `uncompress` / `compress-status`）、`compacter/review_gui.py`（画面）。テスト: `tests/test_compress.py`。実機での確認手順: [VERIFY-compress-windows.md](VERIFY-compress-windows.md)
 > 初回の範囲: **ローカルの NTFS で、`recommended` を LZNT1 で圧縮する**ことだけ。LZX と btrfs は、方式ごとの受け入れ条件を満たした環境でだけ有効にする。
 
 ## 1. 目的
@@ -95,16 +96,27 @@
 
 ## 4. 受け入れ条件
 
-- [ ] 圧縮の提案が `recommended`（初回は NTFS の LZNT1）でだけ出る。`active` では出ない
-- [ ] 混在した plan、旧版の plan、未知の操作、プレビューのあとに差し替わった plan を CLI と GUI の両方で検証し、**圧縮だけを承認したときに隔離・リンク・purge が呼ばれない**ことをモックで確かめる
-- [ ] 元のファイルと別の実体、親のシンボリックリンクやジャンクション、隔離先の外、リンク数の変化、競合する操作を拒否する。purge の候補から圧縮の記録が常に除外される
-- [ ] 中断、タイムアウト、容量不足、記録の保存失敗を注入して試す。元のパスや別のファイルへの移動・削除・置き換えがなく、再起動したあとに状態を判別できる
-- [ ] 圧縮の前後と undo の前後で、圧縮状態、実体 ID、全体ハッシュ、mtime、ACL や属性、ADS（Windows）や xattr（Linux）が期待どおりであることを確かめる
-- [ ] 実機での確認は、**使い捨てのデータと隔離したテスト用ボリューム**で行う。未対応の構成と、共有 extent を持つ btrfs のファイルは拒否されることも確かめる
-- [ ] 外部コマンドや OS API の呼び出しはモックで単体テストし、実機での確認手順を `docs/` に書く
-- [ ] 管理用ファイルとの名前の衝突、リンクや操作の失敗時に元の場所に別のファイルがある場合、本文が同じで ADS / xattr だけが違う場合、確認後の記録の差し替え、処理の途中で残すファイルが消える場合をテストする（隔離・purge では実装済み。圧縮でも同じ条件で書く）
-- [ ] 既存のテストがすべて通る（`python -m unittest discover -s tests -t .`）
-- [ ] 外部ライブラリを追加しない（標準ライブラリと ctypes のみ）
+凡例: ✅ 実装しテストで確認 / 🟡 実装したが Windows 実機では未確認 / ⬜ 未対応
+
+- ✅ 圧縮の提案が `recommended`（初回は NTFS の LZNT1）でだけ出る。`active` では出ない。archive と非対応の環境は情報表示だけ（`test_proposal_only_in_recommended`、`test_archive_is_info_only`、`test_no_proposal_when_backend_unsupported`）
+- ✅ 混在した plan、旧版の plan、未知の操作、確認後に差し替わった plan・対象を拒否する。圧縮だけを承認したときに隔離・リンク・削除が呼ばれないことをモックで確認（`test_approving_only_compress_never_quarantines_links_or_purges`、`test_validate_rejects_bad_compress_proposals`、`test_old_plan_version_rejected`、`test_targets_changed_after_confirmation`、`test_cli_apply_ignores_compress`。GUI は Playwright で、事前検証していない対象の直接送信を拒否することを確認）
+- ✅ 別の実体、親のシンボリックリンク、リンク数の変化を拒否する。purge の候補から圧縮の記録が常に除外される（`test_replaced_file_is_not_compressed`、`test_symlinked_parent_is_refused`、`test_link_count_change_is_refused`、`test_purge_refuses_compress_log`）。ジャンクションと、他のプロセスによる書き込み・名前の変更は、開いたハンドルの共有モードと最終パスの確認で防ぐ 🟡
+- ✅ 失敗、状態が分からないまま終わった場合、中断（Ctrl+C）、記録の保存失敗を注入して試した。元のパスや別のファイルへの移動・削除・置き換えはなく、記録から状態を判別できる（`test_failure_stops_and_records`、`test_unknown_state_after_failure_is_needs_check`、`test_interrupt_is_recorded`、`test_log_write_failure_changes_nothing`）。展開時の容量不足も確認（`test_uncompress_refuses_other_file_and_low_space`）
+- 🟡 圧縮の前後と undo の前後で、圧縮状態、実体 ID、全体ハッシュ、mtime、xattr を確かめる（モックでは確認済み。xattr は Linux で保持を確認）。ACL・属性・ADS の保持は Windows 実機で確かめる
+- ⬜ 実機での確認（使い捨てのデータと隔離したテスト用ボリューム）。手順は [VERIFY-compress-windows.md](VERIFY-compress-windows.md)。Windows で `python -m unittest` を実行すると、本物の NTFS を使うテスト（`NtfsRealTest`）も動く
+- ✅ OS API の呼び出しはモック（`FakeBackend`）で単体テストし、実機での確認手順を `docs/` に書いた
+- ✅ 管理用ファイルとの名前の衝突、確認後の記録・対象の差し替え、元の場所に別のファイルがある場合をテストした（`test_management_file_name_collision` ほか）
+- ✅ 既存のテストがすべて通る（`python -m unittest discover -s tests -t .`）
+- ✅ 外部ライブラリを追加していない（標準ライブラリと ctypes のみ）
+
+### 実装で決めたこと・残っていること
+
+- **タイムアウト**: `FSCTL_SET_COMPRESSION` は同期的に完了する呼び出しで、途中で打ち切れない。外部コマンドを使わないため、タイムアウトは設けていない。中断（Ctrl+C）は次のファイルに進む前に効き、処理中だったファイルは `needs_check` として記録する。
+- **更新日時**: 圧縮の前に `SetFileTime(0xFFFFFFFF)` で、そのハンドルによる更新日時の変更を止める。前後で mtime が変われば `needs_check` にする。実機での確認が必要。
+- **クラスタサイズ**: 4 KB を超えるボリュームは保守的に対象外にしている。
+- **見積もり**: LZNT1 の代わりに zlib（レベル1）で 64 KiB 単位・4 KiB クラスタの概算をしている。実際より良く見積もることがあるため、画面では「推定」と書き、実行後の実測（`GetCompressedFileSizeW`）と分けて表示する。
+- **全体ハッシュ**: scan では取らず、ユーザーが選んだ対象の事前検証（`prepare`）で取る。承認はその結果（パス・実体 ID・ハッシュ）のダイジェストに結び付け、実行の直前に開いたハンドルでもう一度照合する（3.6）。
+- **未対応のまま**: archive の LZX（WOF）、btrfs の実行。いずれも情報表示だけ。
 
 ## 5. やらないこと
 

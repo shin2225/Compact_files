@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from .actions import item_key, validate_plan
+from .actions import QUARANTINE_ACTIONS, item_key, validate_plan
 from .review import RISK_LABEL, human
 
 Ask = Callable[[str], str]
@@ -163,7 +163,8 @@ def items_from_plan(plan: dict) -> list[dict]:
 
     items = []
     for p in plan["proposals"]:
-        if not p.get("approved"):
+        # 隔離・リンクだけ。圧縮の提案は別の確認フロー（run_compress）で扱う
+        if not p.get("approved") or p.get("action") not in QUARANTINE_ACTIONS:
             continue
         for r in p["remove"]:
             items.append({
@@ -228,4 +229,100 @@ def validate_web_confirmation(items: list[dict], key: str, req: dict, phrase: st
         raise ValueError("ステップ4: 件数が一致しません")
     if phrase is not None and str(req.get("phrase", "")).strip() != phrase:
         raise ValueError("ステップ5: 確認文字列が一致しません")
+    return selected
+
+
+# ---------------------------------------------------------------- 圧縮（隔離・完全削除とは別の操作）
+
+COMPRESS_NOTES = [
+    "圧縮したファイルは、読み書きのたびに CPU を使います（よく使うファイルには向きません）。",
+    "ファイルの中身・名前・場所は変わりません。展開（元に戻す）もできます。",
+    "圧縮したファイルは、NTFS 以外の環境へコピーすると、ふつうの（圧縮されていない）ファイルになります。",
+]
+
+
+def compress_flagged(it: dict) -> bool:
+    """圧縮で1件ずつ確認するもの: リスクが低でないもの。"""
+    return it.get("risk") != "low"
+
+
+def render_compress(i: int, it: dict) -> list[str]:
+    return [
+        f"  {i:>3}. 圧縮するもの: {it['rel']}  ({human(it['size'])}, 約 {human(it.get('est_saved', 0))} 減の見込み)",
+        f"       方式        : {it.get('method_label', it.get('method'))}",
+        f"       理由        : {it.get('reason', '')}",
+        f"       変わらないもの: 中身・名前・場所（ディスク上のサイズだけが変わります）",
+    ]
+
+
+def run_compress(items: list[dict], ask: Ask = input, out: Out = print) -> list[dict]:
+    """圧縮の確認。対象がすべてリスク低なら「バックアップ → 一覧 → 件数」で十分とする（3.9）。
+    リスクが低でないものがあれば、件数の前に1件ずつ確認する。確認を通った items を返す。"""
+    if not items:
+        out("対象がありません。")
+        return []
+    _bar(out, "ステップ1: バックアップの確認（圧縮）")
+    out("  この操作はファイルシステムの透過圧縮です。ファイルを消したり移したりはしません。")
+    for n in COMPRESS_NOTES:
+        out(f"  - {n}")
+    out("  念のため、復元できるバックアップがあることを確かめてから進めてください。")
+    if ask("  復元できるバックアップはありますか? [yes/no] ").strip().lower() not in {"yes", "y"}:
+        out(BACKUP_ADVICE)
+        out("中止しました。何も変更していません。")
+        return []
+
+    total = sum(it.get("size", 0) for it in items)
+    saved = sum(it.get("est_saved", 0) for it in items)
+    _bar(out, f"ステップ2: 圧縮の対象 {len(items)} 件（合計 {human(total)}、約 {human(saved)} 減の見込み）")
+    for i, it in enumerate(items, 1):
+        for line in render_compress(i, it):
+            out(line)
+    if ask(f"\n  上の {len(items)} 件を圧縮します。一覧を確認しましたか? [yes/no] ").strip().lower() not in {"yes", "y"}:
+        out("中止しました。何も変更していません。")
+        return []
+
+    selected = list(items)
+    flagged = [it for it in items if compress_flagged(it)]
+    if flagged:
+        _bar(out, f"ステップ3: 注意が必要な {len(flagged)} 件を1件ずつ確認")
+        for i, it in enumerate(flagged, 1):
+            for line in render_compress(i, it):
+                out(line)
+            ans = ask("  これを圧縮しますか? [yes / no=対象から外す / quit=全体を中止] ").strip().lower()
+            if ans in {"quit", "q"}:
+                out("中止しました。何も変更していません。")
+                return []
+            if ans not in {"yes", "y"}:
+                selected.remove(it)
+        if not selected:
+            out("対象がすべて外されたため、何もしません。")
+            return []
+
+    _bar(out, f"最終確認（{len(selected)} 件）")
+    if ask(f"  圧縮する件数を数字で入力してください（{len(selected)}）: ").strip() != str(len(selected)):
+        out("件数が一致しないため中止しました。何も変更していません。")
+        return []
+    return selected
+
+
+def validate_compress_confirmation(targets: list[dict], req: dict) -> list[dict]:
+    """GUI から送られた圧縮の確認内容をサーバー側で検証する。通らなければ ValueError。"""
+    by_key = {t["key"]: t for t in targets}
+    keys = req.get("selected") or []
+    if not keys:
+        raise ValueError("対象が選ばれていません")
+    unknown = [k for k in keys if k not in by_key]
+    if unknown:
+        raise ValueError(f"事前検証していない対象が含まれています: {unknown[0]}")
+    selected = [by_key[k] for k in dict.fromkeys(keys)]
+    if req.get("backup") is not True:
+        raise ValueError("ステップ1: バックアップの確認が済んでいません")
+    if req.get("list_checked") is not True:
+        raise ValueError("ステップ2: 一覧の確認が済んでいません")
+    confirmed = set(req.get("flagged_confirmed") or [])
+    missing = [t["key"] for t in selected if compress_flagged(t) and t["key"] not in confirmed]
+    if missing:
+        raise ValueError(f"1件ずつの確認が済んでいないものがあります: {missing[0]}")
+    if str(req.get("count", "")).strip() != str(len(selected)):
+        raise ValueError("件数が一致しません")
     return selected
